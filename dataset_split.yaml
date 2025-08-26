@@ -1,0 +1,199 @@
+name: "dataset_split"
+version: "1.0.0"
+description: "Split UI component dataset into train/validation/test sets with proper structure"
+
+parameters:
+  required:
+    - kaggle_input_slug: {type: str, description: "Kaggle dataset identifier (e.g., 'username/dataset-name')"}
+    - src_relative_path: {type: str, description: "Path within kaggle dataset to Classification_Dataset folder"}
+  
+  optional:
+    - train_ratio: {type: float, default: 0.70, description: "Training set ratio"}
+    - val_ratio: {type: float, default: 0.15, description: "Validation set ratio"}
+    - test_ratio: {type: float, default: 0.15, description: "Test set ratio"}
+    - random_seed: {type: int, default: 42, description: "Random seed for reproducibility"}
+    - move_instead_of_copy: {type: bool, default: false, description: "Move files instead of copying"}
+    - output_dir: {type: str, default: "/kaggle/working/dataset_split", description: "Output directory path"}
+
+dependencies:
+  packages: ["pathlib", "shutil", "random", "math", "pandas", "tqdm"]
+  bricks: ["requirements"]
+
+execution:
+  main_script: |
+    from pathlib import Path
+    import os, random, shutil
+    from math import floor
+    import pandas as pd
+    
+    # Optional tqdm for progress bars
+    try:
+        from tqdm import tqdm
+    except:
+        tqdm = lambda x, **k: x
+    
+    # Configuration from parameters
+    KAGGLE_INPUT_SLUG = "{{kaggle_input_slug}}"
+    SRC_RELATIVE_PATH = "{{src_relative_path}}"
+    TRAIN_RATIO, VAL_RATIO, TEST_RATIO = {{train_ratio}}, {{val_ratio}}, {{test_ratio}}
+    RANDOM_SEED = {{random_seed}}
+    MOVE_INSTEAD_OF_COPY = {{move_instead_of_copy}}
+    OUTPUT_DIR = "{{output_dir}}"
+    
+    # Resolve paths
+    src_root = Path(f"/kaggle/input/{KAGGLE_INPUT_SLUG}")
+    if SRC_RELATIVE_PATH:
+        src_root = src_root / SRC_RELATIVE_PATH
+    out_root = Path(OUTPUT_DIR)
+    
+    print("Source:", src_root)
+    print("Output:", out_root)
+    
+    # Helper functions from source code
+    ALLOWED_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+    
+    def list_images(folder: Path):
+        return [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ALLOWED_EXTS]
+    
+    def ensure_dirs(p: Path):
+        p.mkdir(parents=True, exist_ok=True)
+    
+    def transfer(src: Path, dst_dir: Path, move: bool):
+        ensure_dirs(dst_dir)
+        if move:
+            shutil.move(str(src), str(dst_dir / src.name))
+        else:
+            shutil.copy2(src, dst_dir / src.name)
+    
+    def is_category_dir(d: Path):
+        return d.is_dir() and any(child.is_dir() for child in d.iterdir())
+    
+    def get_categories(root: Path):
+        cats = [d for d in root.iterdir() if is_category_dir(d)]
+        if not cats:
+            candidates = [d for d in root.iterdir() if d.is_dir()]
+            for d in candidates:
+                deeper = [x for x in d.iterdir() if is_category_dir(x)]
+                if deeper:
+                    return deeper
+        return cats
+    
+    def safe_split(n, train_r, val_r, test_r):
+        """Deterministic integer split with remainder distribution."""
+        base_tr = floor(n * train_r)
+        base_va = floor(n * val_r)
+        base_te = floor(n * test_r)
+        leftover = n - (base_tr + base_va + base_te)
+        parts = [("train", train_r), ("val", val_r), ("test", test_r)]
+        parts.sort(key=lambda x: x[1], reverse=True)
+        counts = {"train": base_tr, "val": base_va, "test": base_te}
+        for name, _ in parts:
+            if leftover <= 0: break
+            counts[name] += 1
+            leftover -= 1
+        return counts["train"], counts["val"], counts["test"]
+    
+    # Main splitting logic
+    assert abs((TRAIN_RATIO + VAL_RATIO + TEST_RATIO) - 1.0) < 1e-6, "Ratios must sum to 1.0"
+    random.seed(RANDOM_SEED)
+    ensure_dirs(out_root)
+    
+    categories = get_categories(src_root)
+    if not categories:
+        raise SystemExit(f"No category folders found under: {src_root}")
+    
+    stats = []   # (category, component, total, train, val, test)
+    for cat in tqdm(categories, desc="Categories"):
+        components = [d for d in cat.iterdir() if d.is_dir()]
+        if not components:
+            print(f"[WARN] No component folders in category: {cat.name}")
+            continue
+    
+        for comp in components:
+            imgs = list_images(comp)
+            if not imgs:
+                print(f"[WARN] No images in: {cat.name}/{comp.name}")
+                continue
+    
+            random.shuffle(imgs)
+            n = len(imgs)
+            n_tr, n_va, n_te = safe_split(n, TRAIN_RATIO, VAL_RATIO, TEST_RATIO)
+    
+            train_files = imgs[:n_tr]
+            val_files   = imgs[n_tr:n_tr+n_va]
+            test_files  = imgs[n_tr+n_va:n_tr+n_va+n_te]
+    
+            for f in train_files:
+                transfer(f, out_root / "train" / cat.name / comp.name, move=MOVE_INSTEAD_OF_COPY)
+            for f in val_files:
+                transfer(f, out_root / "val" / cat.name / comp.name, move=MOVE_INSTEAD_OF_COPY)
+            for f in test_files:
+                transfer(f, out_root / "test" / cat.name / comp.name, move=MOVE_INSTEAD_OF_COPY)
+    
+            stats.append((cat.name, comp.name, n, len(train_files), len(val_files), len(test_files)))
+    
+    print("\nSplit complete. Writing manifest and summary...")
+    
+    # Generate summary and manifest
+    df = pd.DataFrame(stats, columns=["category","component","total","train","val","test"])
+    summary_path = out_root / "split_summary.csv"
+    df.to_csv(summary_path, index=False)
+    print(f"Summary saved to: {summary_path}")
+    
+    # File-level manifest
+    rows = []
+    for split in ["train", "val", "test"]:
+        split_dir = out_root / split
+        if not split_dir.exists(): 
+            continue
+        for cat in split_dir.iterdir():
+            if not cat.is_dir(): 
+                continue
+            for comp in cat.iterdir():
+                if not comp.is_dir():
+                    continue
+                for img in comp.iterdir():
+                    if img.suffix.lower() in ALLOWED_EXTS:
+                        rows.append({
+                            "path": str(img),
+                            "split": split,
+                            "category": cat.name,
+                            "component": comp.name
+                        })
+    
+    manifest = pd.DataFrame(rows)
+    manifest_path = out_root / "manifest.csv"
+    manifest.to_csv(manifest_path, index=False)
+    print("Manifest saved to:", manifest_path)
+    
+    # Overall counts check
+    overall = manifest.groupby(["split"]).size().rename("count").reset_index()
+    print("Overall split counts:")
+    print(overall)
+    print("Output tree root:", out_root)
+
+validation:
+  pre_execution:
+    - ratios_sum_check: "train_ratio + val_ratio + test_ratio == 1.0"
+    - positive_ratios: "all ratios > 0"
+    - kaggle_path_exists: "check if kaggle input path exists"
+  
+  post_execution:
+    - output_structure_check: "verify train/val/test directories exist"
+    - manifest_validation: "validate manifest.csv structure"
+    - file_count_consistency: "check if split counts match manifest"
+
+outputs:
+  directories:
+    - "{{output_dir}}/train"
+    - "{{output_dir}}/val" 
+    - "{{output_dir}}/test"
+  
+  files:
+    - "{{output_dir}}/manifest.csv"
+    - "{{output_dir}}/split_summary.csv"
+  
+  metadata:
+    - dataset_stats: "split statistics per category/component"
+    - total_images: "total number of images processed"
+    - categories_found: "list of discovered categories"

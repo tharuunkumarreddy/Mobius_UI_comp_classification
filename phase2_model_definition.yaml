@@ -1,0 +1,240 @@
+name: "phase2_model_definition"
+version: "1.0.0"
+description: "Define CLIP-based component classifiers for each UI category"
+
+parameters:
+  required:
+    - component_mappings_file: {type: str, description: "Path to comprehensive component mappings JSON file"}
+  
+  optional:
+    - clip_model_name: {type: str, default: "ViT-B/32", description: "CLIP model architecture"}
+    - feature_dim: {type: int, default: 512, description: "CLIP feature dimension"}
+    - head_dropout: {type: float, default: 0.1, description: "Classification head dropout rate"}
+    - output_dir: {type: str, default: "/kaggle/working/phase2_models", description: "Output directory"}
+    - categories_list: {type: list, default: ["input_forms", "buttons_actions", "navigation", "content_display", "feedback_status", "layout_structure", "interactive_elements", "visual_enhancements"], description: "List of UI categories"}
+
+dependencies:
+  packages: ["torch", "clip", "json", "pathlib"]
+  bricks: ["requirements", "label_mapping"]
+
+execution:
+  main_script: |
+    import torch
+    import torch.nn as nn
+    import json
+    from pathlib import Path
+    
+    # Install CLIP if needed
+    try:
+        import clip
+    except ImportError:
+        import subprocess
+        subprocess.run(["pip", "install", "git+https://github.com/openai/CLIP.git"], check=True)
+        import clip
+    
+    # Configuration from parameters
+    COMPONENT_MAPPINGS_FILE = Path("{{component_mappings_file}}")
+    CLIP_MODEL_NAME = "{{clip_model_name}}"
+    FEATURE_DIM = {{feature_dim}}
+    HEAD_DROPOUT = {{head_dropout}}
+    OUTPUT_DIR = Path("{{output_dir}}")
+    CATEGORIES_LIST = {{categories_list}}
+    
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    print(f"Defining Phase 2 CLIP-based models")
+    print(f"CLIP model: {CLIP_MODEL_NAME}")
+    print(f"Feature dimension: {FEATURE_DIM}")
+    print(f"Head dropout: {HEAD_DROPOUT}")
+    
+    # Load component mappings
+    if not COMPONENT_MAPPINGS_FILE.exists():
+        raise FileNotFoundError(f"Component mappings file not found: {COMPONENT_MAPPINGS_FILE}")
+    
+    with open(COMPONENT_MAPPINGS_FILE) as f:
+        comprehensive_mappings = json.load(f)
+    
+    component_mappings = comprehensive_mappings["component_mappings"]
+    categories_with_components = comprehensive_mappings["categories_with_components"]
+    
+    print(f"Loaded component mappings for {len(categories_with_components)} categories")
+    
+    class CategoryCLIPClassifier(nn.Module):
+        """CLIP-based classifier for specific UI category components"""
+        
+        def __init__(self, clip_model, num_components, dropout_rate=0.1):
+            super(CategoryCLIPClassifier, self).__init__()
+            
+            self.clip_model = clip_model
+            self.feature_dim = clip_model.visual.output_dim
+            self.num_components = num_components
+            
+            # Classification head (from source code)
+            self.head = nn.Sequential(
+                nn.Dropout(dropout_rate),
+                nn.Linear(self.feature_dim, num_components)
+            )
+            
+            # Ensure everything is float32
+            self.head.float()
+        
+        def forward(self, images):
+            # Extract CLIP features
+            features = self.clip_model.encode_image(images)
+            # L2 normalize features (from source code)
+            features = features / features.norm(dim=-1, keepdim=True)
+            # Ensure float32
+            features = features.float()
+            # Classify
+            logits = self.head(features)
+            return logits
+        
+        def get_features(self, images):
+            """Extract normalized CLIP features"""
+            features = self.clip_model.encode_image(images)
+            features = features / features.norm(dim=-1, keepdim=True)
+            return features.float()
+    
+    # Create model definitions for each category
+    model_definitions = {}
+    model_configs = {}
+    
+    # Load base CLIP model once
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    base_clip_model, preprocess = clip.load(CLIP_MODEL_NAME, device=device)
+    base_clip_model.float()  # Ensure float32
+    
+    print(f"Base CLIP model loaded: {CLIP_MODEL_NAME}")
+    print(f"CLIP feature dimension: {base_clip_model.visual.output_dim}")
+    
+    for category in categories_with_components:
+        if category not in component_mappings:
+            print(f"Warning: No components found for category {category}")
+            continue
+        
+        category_info = component_mappings[category]
+        components = category_info["components"]
+        num_components = len(components)
+        
+        print(f"Creating model for {category}: {num_components} components")
+        
+        # Create a copy of CLIP model for this category
+        clip_model_copy, _ = clip.load(CLIP_MODEL_NAME, device=device)
+        clip_model_copy.float()
+        
+        # Create classifier for this category
+        model = CategoryCLIPClassifier(
+            clip_model=clip_model_copy,
+            num_components=num_components,
+            dropout_rate=HEAD_DROPOUT
+        )
+        
+        model_definitions[category] = model
+        
+        # Model configuration
+        model_config = {
+            "category": category,
+            "clip_model_name": CLIP_MODEL_NAME,
+            "num_components": num_components,
+            "components": components,
+            "component_to_idx": category_info["component_to_idx"],
+            "idx_to_component": category_info["idx_to_component"],
+            "feature_dim": model.feature_dim,
+            "head_dropout": HEAD_DROPOUT,
+            "total_params": sum(p.numel() for p in model.parameters()),
+            "trainable_params": sum(p.numel() for p in model.parameters() if p.requires_grad),
+            "architecture": "CategoryCLIPClassifier"
+        }
+        
+        model_configs[category] = model_config
+        
+        print(f"  - Components: {components}")
+        print(f"  - Parameters: {model_config['total_params']:,}")
+    
+    # Save model configurations
+    for category, config in model_configs.items():
+        config_file = OUTPUT_DIR / f"{category}_model_config.json"
+        with open(config_file, 'w') as f:
+            json.dump(config, f, indent=2)
+        print(f"Saved config for {category}")
+    
+    # Save comprehensive model definitions
+    comprehensive_config = {
+        "phase": "phase2",
+        "clip_model_name": CLIP_MODEL_NAME,
+        "feature_dim": FEATURE_DIM,
+        "head_dropout": HEAD_DROPOUT,
+        "total_categories": len(model_definitions),
+        "categories": list(model_definitions.keys()),
+        "model_configs": model_configs,
+        "preprocess_config": {
+            "image_size": 224,
+            "mean": [0.48145466, 0.4578275, 0.40821073],
+            "std": [0.26862954, 0.26130258, 0.27577711]
+        }
+    }
+    
+    comprehensive_file = OUTPUT_DIR / "phase2_comprehensive_config.json"
+    with open(comprehensive_file, 'w') as f:
+        json.dump(comprehensive_config, f, indent=2)
+    
+    # Test models with dummy input
+    print("\nTesting model definitions...")
+    dummy_input = torch.randn(2, 3, 224, 224).to(device)
+    
+    test_results = {}
+    for category, model in model_definitions.items():
+        model.eval()
+        with torch.no_grad():
+            features = model.get_features(dummy_input)
+            logits = model(dummy_input)
+        
+        test_results[category] = {
+            "input_shape": list(dummy_input.shape),
+            "features_shape": list(features.shape),
+            "logits_shape": list(logits.shape),
+            "num_components": logits.shape[1]
+        }
+        
+        print(f"{category}: input{dummy_input.shape} -> features{features.shape} -> logits{logits.shape}")
+    
+    # Save test results
+    test_file = OUTPUT_DIR / "model_test_results.json"
+    with open(test_file, 'w') as f:
+        json.dump(test_results, f, indent=2)
+    
+    print(f"\nPhase 2 model definitions complete!")
+    print(f"Total categories: {len(model_definitions)}")
+    print(f"Configurations saved to: {OUTPUT_DIR}")
+    
+    return model_definitions, model_configs, comprehensive_config
+
+validation:
+  pre_execution:
+    - mappings_file_exists: "verify component mappings file exists"
+    - valid_clip_model: "CLIP model name is valid"
+    - positive_feature_dim: "feature_dim > 0"
+    - valid_dropout: "0 <= head_dropout <= 1"
+    - clip_importable: "verify CLIP can be imported"
+  
+  post_execution:
+    - models_created: "verify model definitions were created for all categories"
+    - config_files_saved: "verify configuration files exist"
+    - model_forward_test: "test forward pass for all models"
+    - consistent_feature_dims: "verify all models have consistent feature dimensions"
+
+outputs:
+  files:
+    - "{{output_dir}}/phase2_comprehensive_config.json"
+    - "{{output_dir}}/{category}_model_config.json"
+    - "{{output_dir}}/model_test_results.json"
+  
+  objects:
+    - model_definitions: "CategoryCLIPClassifier instances per category"
+    - model_configs: "configuration dictionaries per category"
+  
+  metadata:
+    - total_categories: "number of categories with models"
+    - clip_model_name: "CLIP architecture used"
+    - feature_dimension: "CLIP feature dimension"
+    - total_components: "sum of components across all categories"

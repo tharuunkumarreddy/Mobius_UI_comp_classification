@@ -1,0 +1,349 @@
+name: "dataloader_setup"
+version: "1.0.0" 
+description: "Configure data loaders for training/validation/testing with proper transforms"
+
+parameters:
+  required:
+    - dataset_root: {type: str, description: "Root path to split dataset directory"}
+    - phase: {type: str, description: "Training phase: 'phase1' or 'phase2'", enum: ["phase1", "phase2"]}
+  
+  optional:
+    - batch_size_phase1: {type: int, default: 32, description: "Batch size for Phase 1 (ResNet50)"}
+    - batch_size_phase2: {type: int, default: 16, description: "Batch size for Phase 2 (CLIP)"}
+    - num_workers: {type: int, default: 2, description: "Number of data loading workers"}
+    - image_size: {type: int, default: 224, description: "Input image size (square)"}
+    - pin_memory: {type: bool, default: true, description: "Pin memory for faster GPU transfer"}
+    - shuffle_train: {type: bool, default: true, description: "Shuffle training data"}
+    - drop_last: {type: bool, default: false, description: "Drop last incomplete batch"}
+    
+    # Data augmentation parameters
+    - horizontal_flip_prob: {type: float, default: 0.5, description: "Random horizontal flip probability"}
+    - crop_scale_min: {type: float, default: 0.8, description: "Minimum scale for random crop"}
+    - crop_scale_max: {type: float, default: 1.0, description: "Maximum scale for random crop"}
+    - brightness: {type: float, default: 0.2, description: "Color jitter brightness"}
+    - contrast: {type: float, default: 0.2, description: "Color jitter contrast"}
+    - saturation_phase1: {type: float, default: 0.15, description: "Color jitter saturation for Phase 1"}
+    - saturation_phase2: {type: float, default: 0.2, description: "Color jitter saturation for Phase 2"}
+    - hue_phase1: {type: float, default: 0.02, description: "Color jitter hue for Phase 1"}
+    - hue_phase2: {type: float, default: 0.1, description: "Color jitter hue for Phase 2"}
+
+dependencies:
+  packages: ["torch", "torchvision", "pathlib", "PIL"]
+  bricks: ["requirements", "dataset_split", "label_mapping"]
+
+execution:
+  main_script: |
+    import torch
+    from torch.utils.data import Dataset, DataLoader
+    from torchvision import transforms
+    from torchvision.models import ResNet50_Weights
+    from PIL import Image
+    from pathlib import Path
+    import json
+    
+    # Configuration from parameters
+    DATASET_ROOT = Path("{{dataset_root}}")
+    PHASE = "{{phase}}"
+    BATCH_SIZE = {{batch_size_phase1}} if PHASE == "phase1" else {{batch_size_phase2}}
+    NUM_WORKERS = {{num_workers}}
+    IMAGE_SIZE = {{image_size}}
+    PIN_MEMORY = {{pin_memory}}
+    SHUFFLE_TRAIN = {{shuffle_train}}
+    DROP_LAST = {{drop_last}}
+    
+    # Augmentation parameters
+    H_FLIP_PROB = {{horizontal_flip_prob}}
+    CROP_SCALE_MIN = {{crop_scale_min}}
+    CROP_SCALE_MAX = {{crop_scale_max}}
+    BRIGHTNESS = {{brightness}}
+    CONTRAST = {{contrast}}
+    SATURATION = {{saturation_phase1}} if PHASE == "phase1" else {{saturation_phase2}}
+    HUE = {{hue_phase1}} if PHASE == "phase1" else {{hue_phase2}}
+    
+    print(f"Setting up data loaders for {PHASE}")
+    print(f"Dataset root: {DATASET_ROOT}")
+    print(f"Batch size: {BATCH_SIZE}")
+    
+    # Helper functions and dataset classes from source code
+    IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+    
+    def list_images_under_category(category_dir: Path):
+        """Images live under category/component/*.ext (two levels)"""
+        files = []
+        for comp_dir in category_dir.iterdir():
+            if comp_dir.is_dir():
+                for f in comp_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in IMG_EXTS:
+                        files.append(f)
+        return files
+    
+    def list_category_paths(split_dir: Path):
+        """Immediate subfolders inside split/ (these are categories)"""
+        return sorted([p for p in split_dir.iterdir() if p.is_dir()])
+    
+    class UICategoryDataset(Dataset):
+        """Dataset for Phase 1: Labels each image by its CATEGORY."""
+        def __init__(self, split_root: Path, category_to_idx: dict, transform=None):
+            self.transform = transform
+            self.samples = []
+            self.category_to_idx = category_to_idx
+    
+            # Gather (path, category_idx)
+            for cat in sorted(category_to_idx.keys()):
+                cat_dir = split_root / cat
+                if not cat_dir.exists(): 
+                    continue
+                for img_path in list_images_under_category(cat_dir):
+                    self.samples.append((img_path, category_to_idx[cat]))
+    
+            if len(self.samples) == 0:
+                raise RuntimeError(f"No images found under {split_root}. Check paths.")
+    
+        def __len__(self): 
+            return len(self.samples)
+    
+        def __getitem__(self, idx):
+            path, y = self.samples[idx]
+            img = Image.open(path).convert("RGB")
+            if self.transform: 
+                img = self.transform(img)
+            return img, y
+    
+    class CategoryComponentDataset(Dataset):
+        """Dataset for Phase 2: Labels by COMPONENT within specific category."""
+        def __init__(self, root: Path, category: str, components: list, transform=None):
+            self.transform = transform
+            self.category = category
+            self.components = components
+            self.component_to_idx = {comp: idx for idx, comp in enumerate(components)}
+            self.samples = []
+            
+            category_folder = root / category
+            if not category_folder.exists():
+                raise FileNotFoundError(f"Category folder not found: {category_folder}")
+            
+            for component in self.components:
+                component_dir = category_folder / component
+                if component_dir.exists():
+                    for img_path in component_dir.iterdir():
+                        if img_path.suffix.lower() in IMG_EXTS:
+                            self.samples.append((img_path, self.component_to_idx[component]))
+            
+            if len(self.samples) == 0:
+                raise ValueError(f"No samples found for category {category}")
+    
+        def __len__(self):
+            return len(self.samples)
+    
+        def __getitem__(self, idx):
+            img_path, label = self.samples[idx]
+            try:
+                img = Image.open(img_path).convert("RGB")
+                if self.transform:
+                    img = self.transform(img)
+                return img, label
+            except Exception as e:
+                print(f"Error loading image {img_path}: {e}")
+                # Return a black image as fallback
+                img = Image.new('RGB', (IMAGE_SIZE, IMAGE_SIZE), color='black')
+                if self.transform:
+                    img = self.transform(img)
+                return img, label
+    
+    # Setup transforms based on phase
+    if PHASE == "phase1":
+        # ResNet50 transforms with ImageNet normalization
+        imagenet_stats = ResNet50_Weights.IMAGENET1K_V2.transforms()
+        
+        train_transforms = transforms.Compose([
+            transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+            transforms.RandomHorizontalFlip(p=H_FLIP_PROB),
+            transforms.RandomResizedCrop(IMAGE_SIZE, scale=(CROP_SCALE_MIN, CROP_SCALE_MAX)),
+            transforms.ColorJitter(brightness=BRIGHTNESS, contrast=CONTRAST, 
+                                  saturation=SATURATION, hue=HUE),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std),
+        ])
+        
+        eval_transforms = transforms.Compose([
+            transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std),
+        ])
+        
+    else:  # phase2
+        # CLIP transforms
+        train_transforms = transforms.Compose([
+            transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+            transforms.RandomResizedCrop(IMAGE_SIZE, scale=(CROP_SCALE_MIN, CROP_SCALE_MAX)),
+            transforms.RandomHorizontalFlip(p=H_FLIP_PROB),
+            transforms.ColorJitter(brightness=BRIGHTNESS, contrast=CONTRAST, 
+                                  saturation=SATURATION, hue=HUE),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073], 
+                               std=[0.26862954, 0.26130258, 0.27577711])
+        ])
+        
+        eval_transforms = transforms.Compose([
+            transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073], 
+                               std=[0.26862954, 0.26130258, 0.27577711])
+        ])
+    
+    # Create data loaders based on phase
+    dataloaders = {}
+    
+    if PHASE == "phase1":
+        # Load category mappings
+        mappings_dir = DATASET_ROOT.parent / "label_mappings"
+        category_to_idx_file = mappings_dir / "category_to_idx.json"
+        
+        if not category_to_idx_file.exists():
+            raise FileNotFoundError(f"Category mappings not found: {category_to_idx_file}")
+        
+        with open(category_to_idx_file) as f:
+            category_to_idx = json.load(f)
+        
+        print(f"Loaded {len(category_to_idx)} categories for Phase 1")
+        
+        # Create datasets for each split
+        for split in ["train", "val", "test"]:
+            split_dir = DATASET_ROOT / split
+            if not split_dir.exists():
+                print(f"Warning: {split} split not found, skipping")
+                continue
+            
+            transform = train_transforms if split == "train" else eval_transforms
+            shuffle = SHUFFLE_TRAIN if split == "train" else False
+            
+            try:
+                dataset = UICategoryDataset(split_dir, category_to_idx, transform=transform)
+                dataloader = DataLoader(
+                    dataset, 
+                    batch_size=BATCH_SIZE, 
+                    shuffle=shuffle,
+                    num_workers=NUM_WORKERS, 
+                    pin_memory=PIN_MEMORY,
+                    drop_last=DROP_LAST if split == "train" else False
+                )
+                dataloaders[split] = dataloader
+                print(f"{split} dataset: {len(dataset)} samples, {len(dataloader)} batches")
+            except Exception as e:
+                print(f"Error creating {split} dataset: {e}")
+    
+    else:  # phase2
+        # Load component mappings
+        mappings_dir = DATASET_ROOT.parent / "label_mappings"
+        comprehensive_file = mappings_dir / "comprehensive_mappings.json"
+        
+        if not comprehensive_file.exists():
+            raise FileNotFoundError(f"Component mappings not found: {comprehensive_file}")
+        
+        with open(comprehensive_file) as f:
+            comprehensive_mappings = json.load(f)
+        
+        component_mappings = comprehensive_mappings["component_mappings"]
+        categories_with_components = comprehensive_mappings["categories_with_components"]
+        
+        print(f"Loaded component mappings for {len(categories_with_components)} categories")
+        
+        # Create datasets for each category and split
+        dataloaders = {}
+        for category in categories_with_components:
+            category_loaders = {}
+            components = component_mappings[category]["components"]
+            
+            for split in ["train", "val", "test"]:
+                split_dir = DATASET_ROOT / split
+                if not split_dir.exists():
+                    continue
+                
+                transform = train_transforms if split == "train" else eval_transforms
+                shuffle = SHUFFLE_TRAIN if split == "train" else False
+                
+                try:
+                    dataset = CategoryComponentDataset(
+                        split_dir, category, components, transform=transform
+                    )
+                    dataloader = DataLoader(
+                        dataset,
+                        batch_size=BATCH_SIZE,
+                        shuffle=shuffle,
+                        num_workers=NUM_WORKERS,
+                        pin_memory=PIN_MEMORY,
+                        drop_last=DROP_LAST if split == "train" else False
+                    )
+                    category_loaders[split] = dataloader
+                    print(f"{category}/{split}: {len(dataset)} samples, {len(dataloader)} batches")
+                except Exception as e:
+                    print(f"Error creating {category}/{split} dataset: {e}")
+            
+            if category_loaders:
+                dataloaders[category] = category_loaders
+    
+    # Save dataloader configuration for reference
+    config = {
+        "phase": PHASE,
+        "batch_size": BATCH_SIZE,
+        "num_workers": NUM_WORKERS,
+        "image_size": IMAGE_SIZE,
+        "pin_memory": PIN_MEMORY,
+        "shuffle_train": SHUFFLE_TRAIN,
+        "augmentation_params": {
+            "horizontal_flip_prob": H_FLIP_PROB,
+            "crop_scale": [CROP_SCALE_MIN, CROP_SCALE_MAX],
+            "color_jitter": {
+                "brightness": BRIGHTNESS,
+                "contrast": CONTRAST,
+                "saturation": SATURATION,
+                "hue": HUE
+            }
+        }
+    }
+    
+    config_file = Path(f"/kaggle/working/{PHASE}_dataloader_config.json")
+    with open(config_file, 'w') as f:
+        json.dump(config, f, indent=2)
+    
+    print(f"Dataloader setup complete for {PHASE}")
+    print(f"Configuration saved to: {config_file}")
+    
+    # Store dataloaders reference (in practice, this would be passed to training)
+    dataloaders_info = {
+        "phase": PHASE,
+        "total_dataloaders": len(dataloaders),
+        "splits_available": list(dataloaders.keys()) if PHASE == "phase1" else list(dataloaders.keys()),
+        "config_file": str(config_file)
+    }
+    
+    return dataloaders, dataloaders_info
+
+validation:
+  pre_execution:
+    - dataset_root_exists: "verify dataset_root directory exists"
+    - valid_phase: "phase must be 'phase1' or 'phase2'"
+    - positive_batch_size: "batch_size > 0"
+    - valid_workers: "num_workers >= 0"
+    - valid_image_size: "image_size > 0"
+    - valid_augmentation_params: "all augmentation parameters in valid ranges"
+  
+  post_execution:
+    - dataloaders_created: "verify dataloaders were created successfully"
+    - config_file_saved: "verify configuration file was saved"
+    - sample_batch_test: "test loading a sample batch from each dataloader"
+
+outputs:
+  files:
+    - "/kaggle/working/{{phase}}_dataloader_config.json"
+  
+  objects:
+    - dataloaders: "configured DataLoader objects"
+    - transforms: "train and evaluation transforms"
+  
+  metadata:
+    - phase: "training phase (phase1 or phase2)"
+    - batch_size: "configured batch size"
+    - total_dataloaders: "number of dataloaders created"
+    - splits_available: "available data splits"
+    - dataset_sizes: "number of samples per split/category"

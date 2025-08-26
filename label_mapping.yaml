@@ -1,0 +1,212 @@
+name: "label_mapping"
+version: "1.0.0"
+description: "Generate category and component label mappings from training data structure"
+
+parameters:
+  required:
+    - dataset_root: {type: str, description: "Root path to split dataset directory"}
+  
+  optional:
+    - output_dir: {type: str, default: "/kaggle/working/label_mappings", description: "Output directory for label mapping files"}
+    - train_split: {type: str, default: "train", description: "Training split directory name"}
+
+dependencies:
+  packages: ["pathlib", "json", "collections"]
+  bricks: ["requirements", "dataset_split"]
+
+execution:
+  main_script: |
+    from pathlib import Path
+    import json
+    from collections import defaultdict
+    
+    # Configuration from parameters
+    DATASET_ROOT = Path("{{dataset_root}}")
+    OUTPUT_DIR = Path("{{output_dir}}")
+    TRAIN_SPLIT = "{{train_split}}"
+    
+    # Create output directory
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    # Helper functions from source code
+    IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+    
+    def list_category_paths(split_dir: Path):
+        """Immediate subfolders inside train/ (these are categories)"""
+        return sorted([p for p in split_dir.iterdir() if p.is_dir()])
+    
+    def list_images_under_category(category_dir: Path):
+        """Images live under category/component/*.ext (two levels)"""
+        files = []
+        for comp_dir in category_dir.iterdir():
+            if comp_dir.is_dir():
+                for f in comp_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in IMG_EXTS:
+                        files.append(f)
+        return files
+    
+    def build_index(root: Path):
+        """
+        Returns:
+          samples: list of (image_path, category_name)
+          categories: sorted list of unique category names
+        """
+        samples = []
+        categories = []
+        for cat_dir in list_category_paths(root):
+            categories.append(cat_dir.name)
+            for img_path in list_images_under_category(cat_dir):
+                samples.append((img_path, cat_dir.name))
+        categories = sorted(set(categories))
+        return samples, categories
+    
+    def discover_components_in_category(category_dir: Path):
+        """Discover all component folders within a category"""
+        components = []
+        if not category_dir.exists():
+            return components
+        
+        for item in category_dir.iterdir():
+            if item.is_dir():
+                # Check if this component directory has images
+                has_images = any(f.suffix.lower() in IMG_EXTS 
+                               for f in item.iterdir() if f.is_file())
+                if has_images:
+                    components.append(item.name)
+        
+        return sorted(components)
+    
+    # Build category mappings from train split
+    train_root = DATASET_ROOT / TRAIN_SPLIT
+    
+    if not train_root.exists():
+        raise FileNotFoundError(f"Training split not found: {train_root}")
+    
+    print(f"Scanning training data at: {train_root}")
+    
+    # Get categories and build category mappings
+    _, categories = build_index(train_root)
+    category_to_idx = {c: i for i, c in enumerate(categories)}
+    idx_to_category = {i: c for c, i in category_to_idx.items()}
+    
+    print(f"Found {len(categories)} categories: {categories}")
+    
+    # Build component mappings for each category
+    component_mappings = {}
+    category_component_stats = {}
+    
+    for category in categories:
+        category_dir = train_root / category
+        components = discover_components_in_category(category_dir)
+        
+        if components:
+            # Create component mappings
+            comp_to_idx = {comp: idx for idx, comp in enumerate(components)}
+            idx_to_comp = {idx: comp for comp, idx in comp_to_idx.items()}
+            
+            component_mappings[category] = {
+                'components': components,
+                'component_to_idx': comp_to_idx,
+                'idx_to_component': idx_to_comp,
+                'num_components': len(components)
+            }
+            
+            # Count images per component
+            component_counts = {}
+            total_images = 0
+            for comp in components:
+                comp_dir = category_dir / comp
+                if comp_dir.exists():
+                    img_count = len([f for f in comp_dir.iterdir() 
+                                   if f.is_file() and f.suffix.lower() in IMG_EXTS])
+                    component_counts[comp] = img_count
+                    total_images += img_count
+            
+            category_component_stats[category] = {
+                'total_images': total_images,
+                'num_components': len(components),
+                'component_counts': component_counts
+            }
+            
+            print(f"Category '{category}': {len(components)} components, {total_images} images")
+        else:
+            print(f"Warning: No components found for category '{category}'")
+    
+    # Save category mappings
+    category_mapping_files = {
+        'category_to_idx.json': category_to_idx,
+        'idx_to_category.json': idx_to_category,
+        'categories_list.json': categories,
+        'category_stats.json': {
+            'total_categories': len(categories),
+            'categories': categories,
+            'category_component_counts': {cat: stats['num_components'] 
+                                        for cat, stats in category_component_stats.items()}
+        }
+    }
+    
+    for filename, data in category_mapping_files.items():
+        filepath = OUTPUT_DIR / filename
+        with open(filepath, 'w') as f:
+            json.dump(data, f, indent=2)
+        print(f"Saved {filename}")
+    
+    # Save component mappings for each category
+    components_dir = OUTPUT_DIR / 'components'
+    components_dir.mkdir(exist_ok=True)
+    
+    for category, mappings in component_mappings.items():
+        category_file = components_dir / f'{category}_components.json'
+        with open(category_file, 'w') as f:
+            json.dump(mappings, f, indent=2)
+        print(f"Saved component mappings for {category}")
+    
+    # Save comprehensive component mappings (for Phase 2)
+    comprehensive_mappings = {
+        'component_mappings': component_mappings,
+        'category_stats': category_component_stats,
+        'total_categories': len(categories),
+        'categories_with_components': list(component_mappings.keys())
+    }
+    
+    comprehensive_file = OUTPUT_DIR / 'comprehensive_mappings.json'
+    with open(comprehensive_file, 'w') as f:
+        json.dump(comprehensive_mappings, f, indent=2)
+    print(f"Saved comprehensive mappings")
+    
+    # Print summary
+    print(f"\nLabel Mapping Summary:")
+    print(f"- Total categories: {len(categories)}")
+    print(f"- Categories with components: {len(component_mappings)}")
+    print(f"- Total components across all categories: {sum(len(m['components']) for m in component_mappings.values())}")
+    
+    print(f"\nFiles saved to: {OUTPUT_DIR}")
+
+validation:
+  pre_execution:
+    - dataset_exists: "verify dataset_root path exists"
+    - train_split_exists: "verify train split directory exists"
+  
+  post_execution:
+    - mapping_files_exist: "verify all mapping JSON files were created"
+    - category_consistency: "verify category mappings are bidirectional"
+    - component_consistency: "verify component mappings for each category"
+    - no_empty_categories: "ensure all categories have at least one component"
+
+outputs:
+  files:
+    # Category-level mappings (for Phase 1)
+    - "{{output_dir}}/category_to_idx.json"
+    - "{{output_dir}}/idx_to_category.json" 
+    - "{{output_dir}}/categories_list.json"
+    - "{{output_dir}}/category_stats.json"
+    
+    # Component-level mappings (for Phase 2)
+    - "{{output_dir}}/comprehensive_mappings.json"
+    - "{{output_dir}}/components/*.json"
+  
+  metadata:
+    - total_categories: "number of UI categories discovered"
+    - total_components: "total components across all categories"
+    - categories_list: "list of category names"
+    - mapping_stats: "statistics for each category and component"

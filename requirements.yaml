@@ -1,0 +1,80 @@
+name: "requirements"
+version: "1.0.0"
+description: "Python dependencies for UI component classification pipeline"
+
+parameters:
+  optional:
+    - python_version: {type: str, default: "3.8+", description: "Required Python version"}
+    - torch_version: {type: str, default: ">=1.12.0", description: "PyTorch version"}
+    - torchvision_version: {type: str, default: ">=0.13.0", description: "TorchVision version"}
+
+dependencies:
+  system_requirements:
+    - python: ">=3.8"
+    - cuda: ">=11.0"  # Optional for GPU support
+
+  python_packages:
+    # Core ML frameworks
+    - torch: ">=1.12.0"
+    - torchvision: ">=0.13.0" 
+    - numpy: ">=1.21.0"
+    
+    # CLIP model
+    - git+https://github.com/openai/CLIP.git
+    
+    # Data processing
+    - pandas: ">=1.3.0"
+    - pillow: ">=8.3.0"
+    - pathlib: ">=1.0.1"
+    - tqdm: ">=4.62.0"
+    - scikit-learn: ">=1.0.0"
+    
+    # Utilities
+    - matplotlib: ">=3.4.0"
+    - seaborn: ">=0.11.0"
+    - jupyter: ">=1.0.0"
+
+execution:
+  install_script: |
+    #!/bin/bash
+    # Install requirements for UI classification pipeline
+    
+    pip install torch>=1.12.0 torchvision>=0.13.0
+    pip install pandas>=1.3.0 pillow>=8.3.0 pathlib>=1.0.1
+    pip install tqdm>=4.62.0 scikit-learn>=1.0.0
+    pip install matplotlib>=3.4.0 seaborn>=0.11.0
+    pip install git+https://github.com/openai/CLIP.git
+    
+    echo "All requirements installed successfully"
+
+validation:
+  import_test: |
+    import torch
+    import torchvision
+    import numpy as np
+    import pandas as pd
+    import PIL
+    import tqdm
+    import sklearn
+    import matplotlib
+    import seaborn
+    
+    # Test CLIP installation
+    try:
+        import clip
+        print("CLIP installed successfully")
+    except ImportError as e:
+        print(f"CLIP installation failed: {e}")
+        exit(1)
+    
+    # Test CUDA availability
+    print(f"CUDA available: {torch.cuda.is_available()}")
+    if torch.cuda.is_available():
+        print(f"CUDA devices: {torch.cuda.device_count()}")
+    
+    print("All requirements validated successfully")
+
+outputs:
+  environment_info:
+    - package_versions.txt
+    - cuda_info.txt

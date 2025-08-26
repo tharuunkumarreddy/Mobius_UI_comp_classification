@@ -1,0 +1,545 @@
+name: "inference_pipeline"
+version: "1.0.0"
+description: "End-to-end inference pipeline combining Phase 1 and Phase 2 models for UI component classification"
+
+parameters:
+  required:
+    - phase1_model_path: {type: str, description: "Path to trained Phase 1 ResNet50 model"}
+    - phase2_models_dir: {type: str, description: "Directory containing trained Phase 2 CLIP models"}
+  
+  optional:
+    - confidence_threshold_category: {type: float, default: 0.3, description: "Minimum confidence for category predictions"}
+    - confidence_threshold_component: {type: float, default: 0.25, description: "Minimum confidence for component predictions"}
+    - topk_category: {type: int, default: 3, description: "Number of top category predictions to consider"}
+    - topk_component: {type: int, default: 5, description: "Number of top component predictions to return"}
+    - batch_size: {type: int, default: 16, description: "Batch size for inference"}
+    - output_dir: {type: str, default: "/kaggle/working/inference_pipeline", description: "Output directory"}
+    - image_extensions: {type: list, default: [".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"], description: "Supported image extensions"}
+
+dependencies:
+  packages: ["torch", "torchvision", "clip", "PIL", "json", "pathlib", "os"]
+  bricks: ["requirements", "phase1_training", "phase2_training"]
+
+execution:
+  main_script: |
+    import json
+    import time
+    import warnings
+    from pathlib import Path
+    from PIL import Image
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torchvision.models import resnet50, ResNet50_Weights
+    from torchvision import transforms
+    import os
+    
+    # Install CLIP if needed
+    try:
+        import clip
+    except ImportError:
+        import subprocess
+        subprocess.run(["pip", "install", "git+https://github.com/openai/CLIP.git"], check=True)
+        import clip
+    
+    warnings.filterwarnings("ignore")
+    
+    # Configuration from parameters
+    PHASE1_MODEL_PATH = Path("{{phase1_model_path}}")
+    PHASE2_MODELS_DIR = Path("{{phase2_models_dir}}")
+    CONFIDENCE_THRESHOLD_CATEGORY = {{confidence_threshold_category}}
+    CONFIDENCE_THRESHOLD_COMPONENT = {{confidence_threshold_component}}
+    TOPK_CATEGORY = {{topk_category}}
+    TOPK_COMPONENT = {{topk_component}}
+    BATCH_SIZE = {{batch_size}}
+    OUTPUT_DIR = Path("{{output_dir}}")
+    IMAGE_EXTENSIONS = {ext.lower() for ext in {{image_extensions}}}
+    
+    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    print(f"Initializing UI Component Prediction Pipeline")
+    print(f"Device: {DEVICE}")
+    print(f"Phase 1 model: {PHASE1_MODEL_PATH}")
+    print(f"Phase 2 models: {PHASE2_MODELS_DIR}")
+    
+    class CategoryClassifier:
+        """Phase 1: ResNet50-based category classifier (from source code)"""
+        
+        def __init__(self, model_path):
+            self.model_path = Path(model_path)
+            self.device = torch.device(DEVICE)
+            
+            self._load_label_mappings()
+            self._load_model()
+            self._setup_transforms()
+        
+        def _load_label_mappings(self):
+            """Load category label mappings"""
+            # Load checkpoint to get mappings
+            checkpoint = torch.load(self.model_path, map_location="cpu")
+            self.category_to_idx = checkpoint["category_to_idx"]
+            self.idx_to_category = {int(k): v for k, v in checkpoint["idx_to_category"].items()}
+            
+            self.num_categories = len(self.category_to_idx)
+            self.categories = list(self.category_to_idx.keys())
+        
+        def _load_model(self):
+            """Load the trained ResNet50 model"""
+            checkpoint = torch.load(self.model_path, map_location="cpu")
+            
+            # Create model with same architecture as training
+            self.model = resnet50(weights=None)
+            self.model.fc = nn.Sequential(
+                nn.Dropout(p=0.2),
+                nn.Linear(self.model.fc.in_features, self.num_categories)
+            )
+            
+            # Load trained weights
+            self.model.load_state_dict(checkpoint["model_state"])
+            self.model.eval()
+            self.model.to(self.device)
+            
+            # Get image size from checkpoint
+            self.image_size = checkpoint.get("image_size", 224)
+        
+        def _setup_transforms(self):
+            """Setup image preprocessing transforms"""
+            imagenet_stats = ResNet50_Weights.IMAGENET1K_V2.transforms()
+            
+            self.transform = transforms.Compose([
+                transforms.Resize((self.image_size, self.image_size)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std)
+            ])
+        
+        @torch.no_grad()
+        def predict(self, image_path, topk=TOPK_CATEGORY):
+            """Predict category for an image"""
+            # Load and preprocess image
+            try:
+                image = Image.open(image_path).convert("RGB")
+            except Exception as e:
+                raise ValueError(f"Could not load image {image_path}: {e}")
+            
+            # Transform and add batch dimension
+            x = self.transform(image).unsqueeze(0).to(self.device)
+            
+            # Forward pass
+            with torch.no_grad():
+                logits = self.model(x)
+                probs = F.softmax(logits, dim=-1).squeeze(0)
+            
+            # Get top-k predictions
+            top_probs, top_indices = torch.topk(probs, k=min(topk, len(probs)))
+            
+            results = []
+            for i in range(len(top_probs)):
+                idx = top_indices[i].item()
+                prob = top_probs[i].item()
+                category = self.idx_to_category[idx]
+                results.append((category, prob))
+            
+            return results
+    
+    class ComponentClassifier:
+        """Phase 2: CLIP-based component classifiers (from source code)"""
+        
+        def __init__(self, models_dir):
+            self.models_dir = Path(models_dir)
+            self.device = torch.device(DEVICE)
+            self.loaded_models = {}  # Cache for loaded models
+            
+            self._discover_available_models()
+        
+        def _discover_available_models(self):
+            """Find all available category models"""
+            self.available_models = {}
+            
+            # Look for model files
+            for model_file in self.models_dir.glob("*_clip_best.pt"):
+                # Extract category name from filename
+                category_name = model_file.stem.replace("_clip_best", "")
+                self.available_models[category_name.upper()] = model_file
+            
+            if not self.available_models:
+                raise FileNotFoundError("No Phase 2 models found!")
+        
+        def _load_model_for_category(self, category):
+            """Load CLIP model and head for a specific category"""
+            category_upper = category.upper()
+            
+            # Check if already loaded
+            if category_upper in self.loaded_models:
+                return self.loaded_models[category_upper]
+            
+            # Find model file
+            if category_upper not in self.available_models:
+                raise ValueError(f"No model found for category: {category}. Available: {list(self.available_models.keys())}")
+            
+            model_file = self.available_models[category_upper]
+            
+            try:
+                # Load checkpoint
+                checkpoint = torch.load(model_file, map_location="cpu")
+                
+                # Load CLIP backbone
+                clip_model, _ = clip.load("ViT-B/32", device=self.device)
+                clip_model.load_state_dict(checkpoint["clip_model_state"])
+                
+                # Ensure CLIP model is in float32
+                clip_model.float()
+                clip_model.eval()
+                
+                # Create classification head
+                feature_dim = clip_model.visual.output_dim  # Should be 512
+                num_classes = len(checkpoint["components"])
+                
+                head = nn.Sequential(
+                    nn.Dropout(0.1),
+                    nn.Linear(feature_dim, num_classes)
+                )
+                head.load_state_dict(checkpoint["head_state"])
+                
+                # Ensure head is also in float32
+                head.float()
+                head.eval()
+                head.to(self.device)
+                
+                # Setup preprocessing
+                preprocess = transforms.Compose([
+                    transforms.Resize((224, 224)),
+                    transforms.ToTensor(),
+                    transforms.Normalize(
+                        mean=[0.48145466, 0.4578275, 0.40821073],
+                        std=[0.26862954, 0.26130258, 0.27577711]
+                    )
+                ])
+                
+                # Ensure idx_to_component mapping has correct key types
+                idx_to_component = {}
+                if 'idx_to_component' in checkpoint:
+                    for k, v in checkpoint['idx_to_component'].items():
+                        idx_to_component[int(k)] = v
+                else:
+                    idx_to_component = {i: comp for i, comp in enumerate(checkpoint['components'])}
+                
+                # Store model info
+                model_info = {
+                    'clip_model': clip_model,
+                    'head': head,
+                    'preprocess': preprocess,
+                    'components': checkpoint['components'],
+                    'component_to_idx': checkpoint['component_to_idx'],
+                    'idx_to_component': idx_to_component
+                }
+                
+                self.loaded_models[category_upper] = model_info
+                
+                return model_info
+                
+            except Exception as e:
+                raise RuntimeError(f"Failed to load model for {category}: {e}")
+        
+        @torch.no_grad() 
+        def predict(self, image_path, category, topk=TOPK_COMPONENT):
+            """Predict component within a category"""
+            # Load model for this category
+            model_info = self._load_model_for_category(category)
+            
+            # Load and preprocess image
+            try:
+                image = Image.open(image_path).convert("RGB")
+            except Exception as e:
+                raise ValueError(f"Could not load image {image_path}: {e}")
+            
+            # Preprocess image
+            x = model_info['preprocess'](image).unsqueeze(0).to(self.device)
+            
+            # Extract CLIP features
+            features = model_info['clip_model'].encode_image(x)
+            features = features / features.norm(dim=-1, keepdim=True)  # L2 normalize
+            
+            # Ensure features are float32 before passing to head
+            features = features.float()
+            
+            # Classify with head
+            logits = model_info['head'](features)
+            probs = F.softmax(logits, dim=-1).squeeze(0)
+            
+            # Get top-k predictions
+            top_probs, top_indices = torch.topk(probs, k=min(topk, len(probs)))
+            
+            results = []
+            for i in range(len(top_probs)):
+                idx = top_indices[i].item()
+                prob = top_probs[i].item()
+                
+                if idx in model_info['idx_to_component']:
+                    component = model_info['idx_to_component'][idx]
+                else:
+                    if idx < len(model_info['components']):
+                        component = model_info['components'][idx]
+                    else:
+                        component = f"UNKNOWN_COMPONENT_{idx}"
+                
+                results.append((component, prob))
+            
+            return results
+    
+    class UIComponentPredictor:
+        """Complete two-phase UI component classification system (from source code)"""
+        
+        def __init__(self, phase1_path, phase2_dir, verbose=False):
+            if verbose:
+                print("Initializing UI Component Predictor...")
+            
+            # Initialize both phases
+            self.phase1 = CategoryClassifier(phase1_path)
+            self.phase2 = ComponentClassifier(phase2_dir)
+            
+            if verbose:
+                print("UI Component Predictor ready!")
+        
+        def predict_single(self, image_path):
+            """
+            Predict UI component category and type for a single image
+            
+            Args:
+                image_path: Path to the UI component image
+                
+            Returns:
+                dict: Prediction result in JSON format
+            """
+            try:
+                # Phase 1: Category prediction
+                category_results = self.phase1.predict(image_path, topk=1)
+                best_category, best_cat_conf = category_results[0]
+                
+                # Phase 2: Component prediction
+                component_results = self.phase2.predict(image_path, best_category, topk=1)
+                best_component, best_comp_conf = component_results[0]
+                
+                return {
+                    "image_name": os.path.basename(image_path),
+                    "predicted_category": best_category,
+                    "category_confidence": best_cat_conf,
+                    "predicted_component": best_component,
+                    "component_confidence": best_comp_conf,
+                    "full_prediction": f"{best_category}/{best_component}",
+                    "success": True,
+                    "error": None
+                }
+                
+            except Exception as e:
+                return {
+                    "image_name": os.path.basename(image_path),
+                    "predicted_category": None,
+                    "category_confidence": 0.0,
+                    "predicted_component": None,
+                    "component_confidence": 0.0,
+                    "full_prediction": f"ERROR: {str(e)}",
+                    "success": False,
+                    "error": str(e)
+                }
+        
+        def predict_folder(self, folder_path, output_file=None):
+            """
+            Predict UI components for all images in a folder
+            
+            Args:
+                folder_path: Path to folder containing images
+                output_file: Optional path to save JSON results
+                
+            Returns:
+                list: List of prediction results
+            """
+            folder_path = Path(folder_path)
+            
+            if not folder_path.exists():
+                raise FileNotFoundError(f"Folder not found: {folder_path}")
+            
+            # Find all image files
+            image_files = []
+            for ext in IMAGE_EXTENSIONS:
+                image_files.extend(folder_path.glob(f"*{ext}"))
+                image_files.extend(folder_path.glob(f"*{ext.upper()}"))
+            
+            if not image_files:
+                return []
+            
+            results = []
+            print(f"Processing {len(image_files)} images...")
+            
+            for i, image_file in enumerate(image_files, 1):
+                result = self.predict_single(image_file)
+                results.append(result)
+                
+                if i % 10 == 0:
+                    print(f"Processed {i}/{len(image_files)} images")
+            
+            # Save to file if specified
+            if output_file:
+                with open(output_file, 'w') as f:
+                    json.dump(results, f, indent=2)
+                print(f"Results saved to: {output_file}")
+            
+            return results
+        
+        def predict(self, path, output_file=None):
+            """
+            Predict UI components for either a single image or folder of images
+            
+            Args:
+                path: Path to image file or folder
+                output_file: Optional path to save JSON results
+                
+            Returns:
+                dict or list: Prediction result(s)
+            """
+            path = Path(path)
+            
+            if not path.exists():
+                raise FileNotFoundError(f"Path not found: {path}")
+            
+            if path.is_file():
+                # Single image
+                result = self.predict_single(path)
+                print(json.dumps([result], indent=2))
+                
+                if output_file:
+                    with open(output_file, 'w') as f:
+                        json.dump([result], f, indent=2)
+                
+                return result
+            
+            elif path.is_dir():
+                # Folder of images
+                results = self.predict_folder(path, output_file)
+                print(json.dumps(results, indent=2))
+                return results
+            
+            else:
+                raise ValueError(f"Invalid path: {path}")
+    
+    # Initialize the inference pipeline
+    try:
+        print("Loading models...")
+        predictor = UIComponentPredictor(PHASE1_MODEL_PATH, PHASE2_MODELS_DIR, verbose=True)
+        
+        # Save pipeline configuration
+        pipeline_config = {
+            "phase1_model_path": str(PHASE1_MODEL_PATH),
+            "phase2_models_dir": str(PHASE2_MODELS_DIR),
+            "confidence_thresholds": {
+                "category": CONFIDENCE_THRESHOLD_CATEGORY,
+                "component": CONFIDENCE_THRESHOLD_COMPONENT
+            },
+            "topk_predictions": {
+                "category": TOPK_CATEGORY,
+                "component": TOPK_COMPONENT
+            },
+            "device": DEVICE,
+            "supported_extensions": list(IMAGE_EXTENSIONS),
+            "categories_available": predictor.phase1.categories,
+            "phase2_models_available": list(predictor.phase2.available_models.keys())
+        }
+        
+        config_file = OUTPUT_DIR / "inference_pipeline_config.json"
+        with open(config_file, 'w') as f:
+            json.dump(pipeline_config, f, indent=2)
+        
+        print(f"Inference pipeline initialized successfully!")
+        print(f"Available categories: {pipeline_config['categories_available']}")
+        print(f"Phase 2 models loaded: {len(pipeline_config['phase2_models_available'])}")
+        print(f"Configuration saved to: {config_file}")
+        
+        # Example usage function
+        def run_inference_example(test_path="/kaggle/input/example-testing"):
+            """Example function to run inference on test data"""
+            if Path(test_path).exists():
+                print(f"\nRunning inference on: {test_path}")
+                results = predictor.predict(test_path, 
+                                          output_file=OUTPUT_DIR / "inference_results.json")
+                
+                # Generate summary statistics
+                if isinstance(results, list):
+                    successful_predictions = [r for r in results if r['success']]
+                    failed_predictions = [r for r in results if not r['success']]
+                    
+                    summary = {
+                        "total_images": len(results),
+                        "successful_predictions": len(successful_predictions),
+                        "failed_predictions": len(failed_predictions),
+                        "success_rate": len(successful_predictions) / len(results) if results else 0,
+                        "avg_category_confidence": sum(r['category_confidence'] for r in successful_predictions) / len(successful_predictions) if successful_predictions else 0,
+                        "avg_component_confidence": sum(r['component_confidence'] for r in successful_predictions) / len(successful_predictions) if successful_predictions else 0,
+                        "category_distribution": {},
+                        "component_distribution": {}
+                    }
+                    
+                    # Calculate distributions
+                    for result in successful_predictions:
+                        cat = result['predicted_category']
+                        comp = result['predicted_component']
+                        
+                        summary['category_distribution'][cat] = summary['category_distribution'].get(cat, 0) + 1
+                        summary['component_distribution'][comp] = summary['component_distribution'].get(comp, 0) + 1
+                    
+                    summary_file = OUTPUT_DIR / "inference_summary.json"
+                    with open(summary_file, 'w') as f:
+                        json.dump(summary, f, indent=2)
+                    
+                    print(f"Inference summary saved to: {summary_file}")
+                    return summary
+            else:
+                print(f"Test path not found: {test_path}")
+                return None
+        
+        # Store the predictor and example function for use
+        globals()['ui_predictor'] = predictor
+        globals()['run_inference_example'] = run_inference_example
+        
+        return predictor, pipeline_config
+        
+    except Exception as e:
+        print(f"Failed to initialize inference pipeline: {e}")
+        raise
+
+validation:
+  pre_execution:
+    - phase1_model_exists: "verify Phase 1 model file exists"
+    - phase2_models_dir_exists: "verify Phase 2 models directory exists"
+    - valid_confidence_thresholds: "0 <= confidence thresholds <= 1"
+    - positive_topk: "topk values > 0"
+    - valid_batch_size: "batch_size > 0"
+    - pytorch_available: "verify PyTorch installation"
+    - clip_available: "verify CLIP can be imported"
+  
+  post_execution:
+    - predictor_initialized: "verify predictor object was created"
+    - config_file_saved: "verify pipeline configuration file exists"
+    - models_loaded: "verify both Phase 1 and Phase 2 models loaded successfully"
+    - inference_test: "test inference on a sample image"
+
+outputs:
+  files:
+    - "{{output_dir}}/inference_pipeline_config.json"
+    - "{{output_dir}}/inference_results.json"
+    - "{{output_dir}}/inference_summary.json"
+  
+  objects:
+    - ui_predictor: "initialized UIComponentPredictor instance"
+    - pipeline_config: "pipeline configuration dictionary"
+  
+  functions:
+    - predict_single: "predict single image function"
+    - predict_folder: "predict folder of images function"
+    - run_inference_example: "example inference function"
+  
+  metadata:
+    - categories_available: "list of UI categories available"
+    - phase2_models_count: "number of Phase 2 models loaded"
+    - device_used: "computation device (CPU/GPU)"
+    - supported_extensions: "supported image file extensions"

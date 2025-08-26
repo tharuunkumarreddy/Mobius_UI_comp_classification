@@ -1,0 +1,432 @@
+name: "phase1_training"
+version: "1.0.0"
+description: "Train Phase 1 ResNet50-based category classifier"
+
+parameters:
+  required:
+    - dataset_root: {type: str, description: "Root path to split dataset directory"}
+    - model_config_file: {type: str, description: "Path to Phase 1 model configuration file"}
+  
+  optional:
+    - num_epochs: {type: int, default: 10, description: "Number of training epochs"}
+    - learning_rate: {type: float, default: 3e-4, description: "Initial learning rate"}
+    - weight_decay: {type: float, default: 1e-4, description: "L2 regularization weight decay"}
+    - batch_size: {type: int, default: 32, description: "Training batch size"}
+    - num_workers: {type: int, default: 2, description: "Number of data loading workers"}
+    - scheduler_type: {type: str, default: "cosine_with_warmup", description: "Learning rate scheduler"}
+    - warmup_ratio: {type: float, default: 0.05, description: "Warmup steps ratio"}
+    - mixed_precision: {type: bool, default: true, description: "Use mixed precision training"}
+    - seed: {type: int, default: 42, description: "Random seed for reproducibility"}
+    - output_dir: {type: str, default: "/kaggle/working/phase1_resnet50", description: "Output directory"}
+    - save_best_only: {type: bool, default: true, description: "Save only best model"}
+    - early_stopping_patience: {type: int, default: 5, description: "Early stopping patience"}
+
+dependencies:
+  packages: ["torch", "torchvision", "json", "math", "time", "pathlib", "numpy", "random"]
+  bricks: ["requirements", "dataset_split", "label_mapping", "dataloader_setup", "phase1_model_definition"]
+
+execution:
+  main_script: |
+    import os
+    import json
+    import math
+    import random
+    import time
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    import torch.backends.cudnn as cudnn
+    from torch.utils.data import Dataset, DataLoader
+    from torchvision import transforms
+    from torchvision.models import resnet50, ResNet50_Weights
+    from PIL import Image
+    from pathlib import Path
+    
+    # Configuration from parameters
+    DATASET_ROOT = Path("{{dataset_root}}")
+    MODEL_CONFIG_FILE = Path("{{model_config_file}}")
+    NUM_EPOCHS = {{num_epochs}}
+    LEARNING_RATE = {{learning_rate}}
+    WEIGHT_DECAY = {{weight_decay}}
+    BATCH_SIZE = {{batch_size}}
+    NUM_WORKERS = {{num_workers}}
+    SCHEDULER_TYPE = "{{scheduler_type}}"
+    WARMUP_RATIO = {{warmup_ratio}}
+    MIXED_PRECISION = {{mixed_precision}}
+    SEED = {{seed}}
+    OUTPUT_DIR = Path("{{output_dir}}")
+    SAVE_BEST_ONLY = {{save_best_only}}
+    EARLY_STOPPING_PATIENCE = {{early_stopping_patience}}
+    
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    # Set seed for reproducibility (from source code)
+    def set_seed(seed=42):
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        cudnn.deterministic = False
+        cudnn.benchmark = True
+    
+    set_seed(SEED)
+    
+    print(f"Starting Phase 1 training")
+    print(f"Dataset: {DATASET_ROOT}")
+    print(f"Epochs: {NUM_EPOCHS}")
+    print(f"Learning rate: {LEARNING_RATE}")
+    print(f"Batch size: {BATCH_SIZE}")
+    print(f"Mixed precision: {MIXED_PRECISION}")
+    
+    # Helper functions from source code
+    IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+    
+    def list_category_paths(split_dir: Path):
+        return sorted([p for p in split_dir.iterdir() if p.is_dir()])
+    
+    def list_images_under_category(category_dir: Path):
+        files = []
+        for comp_dir in category_dir.iterdir():
+            if comp_dir.is_dir():
+                for f in comp_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in IMG_EXTS:
+                        files.append(f)
+        return files
+    
+    class UICategoryDataset(Dataset):
+        """Labels each image by its CATEGORY (parent of component)."""
+        def __init__(self, split_root: Path, category_to_idx: dict, transform=None):
+            self.transform = transform
+            self.samples = []
+            self.category_to_idx = category_to_idx
+    
+            # Gather (path, category_idx)
+            for cat in sorted(category_to_idx.keys()):
+                cat_dir = split_root / cat
+                if not cat_dir.exists(): 
+                    continue
+                for img_path in list_images_under_category(cat_dir):
+                    self.samples.append((img_path, category_to_idx[cat]))
+    
+            if len(self.samples) == 0:
+                raise RuntimeError(f"No images found under {split_root}. Check paths.")
+    
+        def __len__(self): 
+            return len(self.samples)
+    
+        def __getitem__(self, idx):
+            path, y = self.samples[idx]
+            img = Image.open(path).convert("RGB")
+            if self.transform: 
+                img = self.transform(img)
+            return img, y
+    
+    # Load label mappings
+    mappings_dir = DATASET_ROOT.parent / "label_mappings"
+    category_to_idx_file = mappings_dir / "category_to_idx.json"
+    idx_to_category_file = mappings_dir / "idx_to_category.json"
+    
+    with open(category_to_idx_file) as f:
+        category_to_idx = json.load(f)
+    with open(idx_to_category_file) as f:
+        idx_to_category = {int(k): v for k, v in json.load(f).items()}
+    
+    categories = list(category_to_idx.keys())
+    num_categories = len(categories)
+    
+    print(f"Loaded {num_categories} categories: {categories}")
+    
+    # Save label mappings to output directory
+    with open(OUTPUT_DIR / "category_to_idx.json", "w") as f: 
+        json.dump(category_to_idx, f, indent=2)
+    with open(OUTPUT_DIR / "idx_to_category.json", "w") as f: 
+        json.dump(idx_to_category, f, indent=2)
+    
+    # Setup transforms (from source code)
+    IMAGE_SIZE = 224
+    train_tfms = transforms.Compose([
+        transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+        transforms.RandomHorizontalFlip(p=0.5),
+        transforms.RandomResizedCrop(IMAGE_SIZE, scale=(0.8, 1.0)),
+        transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=ResNet50_Weights.IMAGENET1K_V2.transforms().mean,
+                           std=ResNet50_Weights.IMAGENET1K_V2.transforms().std),
+    ])
+    
+    eval_tfms = transforms.Compose([
+        transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=ResNet50_Weights.IMAGENET1K_V2.transforms().mean,
+                           std=ResNet50_Weights.IMAGENET1K_V2.transforms().std),
+    ])
+    
+    # Create datasets
+    train_root = DATASET_ROOT / "train"
+    val_root = DATASET_ROOT / "val"
+    test_root = DATASET_ROOT / "test"
+    
+    train_ds = UICategoryDataset(train_root, category_to_idx, transform=train_tfms)
+    val_ds = UICategoryDataset(val_root, category_to_idx, transform=eval_tfms)
+    
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,
+                              num_workers=NUM_WORKERS, pin_memory=True)
+    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False,
+                            num_workers=NUM_WORKERS, pin_memory=True)
+    
+    print(f"Training samples: {len(train_ds)}")
+    print(f"Validation samples: {len(val_ds)}")
+    print(f"Training batches: {len(train_loader)}")
+    
+    # Model setup (from source code)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    weights = ResNet50_Weights.IMAGENET1K_V2
+    model = resnet50(weights=weights)
+    
+    # Replace classifier head as in source code
+    model.fc = nn.Sequential(
+        nn.Dropout(p=0.2),
+        nn.Linear(model.fc.in_features, num_categories)
+    )
+    model.to(device)
+    
+    # Loss, optimizer, scheduler (from source code)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    
+    # Cosine decay + warmup (from source code)
+    total_steps = NUM_EPOCHS * math.ceil(len(train_loader))
+    warmup_steps = max(100, int(WARMUP_RATIO * total_steps))
+    
+    def lr_lambda(step):
+        if step < warmup_steps:
+            return float(step) / float(max(1, warmup_steps))
+        progress = (step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+    
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    
+    # Mixed precision scaler
+    scaler = torch.cuda.amp.GradScaler() if MIXED_PRECISION else None
+    
+    # Training and evaluation functions (from source code)
+    def accuracy(outputs, targets):
+        preds = outputs.argmax(dim=1)
+        return (preds == targets).float().mean().item()
+    
+    def evaluate(loader):
+        model.eval()
+        running_loss, running_acc, n = 0.0, 0.0, 0
+        with torch.no_grad():
+            for x, y in loader:
+                x, y = x.to(device), y.to(device)
+                if MIXED_PRECISION:
+                    with torch.cuda.amp.autocast():
+                        logits = model(x)
+                        loss = criterion(logits, y)
+                else:
+                    logits = model(x)
+                    loss = criterion(logits, y)
+                
+                bs = y.size(0)
+                running_loss += loss.item() * bs
+                running_acc += accuracy(logits, y) * bs
+                n += bs
+        return running_loss / n, running_acc / n
+    
+    # Training loop
+    best_val_acc = 0.0
+    global_step = 0
+    patience_counter = 0
+    training_history = []
+    
+    print(f"\nStarting training for {NUM_EPOCHS} epochs...")
+    
+    for epoch in range(1, NUM_EPOCHS + 1):
+        model.train()
+        epoch_loss, epoch_acc, seen = 0.0, 0.0, 0
+        t0 = time.time()
+    
+        for x, y in train_loader:
+            x, y = x.to(device), y.to(device)
+            optimizer.zero_grad(set_to_none=True)
+    
+            if MIXED_PRECISION:
+                with torch.cuda.amp.autocast():
+                    logits = model(x)
+                    loss = criterion(logits, y)
+                
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                logits = model(x)
+                loss = criterion(logits, y)
+                loss.backward()
+                optimizer.step()
+    
+            scheduler.step()
+            bs = y.size(0)
+            epoch_loss += loss.item() * bs
+            epoch_acc += accuracy(logits, y) * bs
+            seen += bs
+            global_step += 1
+    
+        train_loss = epoch_loss / seen
+        train_acc = epoch_acc / seen
+        val_loss, val_acc = evaluate(val_loader)
+    
+        dt = time.time() - t0
+        current_lr = scheduler.get_last_lr()[0]
+        
+        print(f"Epoch {epoch:02d}/{NUM_EPOCHS} | {dt:.1f}s | "
+              f"train loss {train_loss:.4f} acc {train_acc:.3f} | "
+              f"val loss {val_loss:.4f} acc {val_acc:.3f} | "
+              f"lr {current_lr:.2e}")
+        
+        # Save training history
+        training_history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "train_acc": train_acc,
+            "val_loss": val_loss,
+            "val_acc": val_acc,
+            "learning_rate": current_lr,
+            "time_seconds": dt
+        })
+    
+        # Save best model (from source code)
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            patience_counter = 0
+            
+            ckpt_path = OUTPUT_DIR / "phase1_resnet50_best.pt"
+            torch.save({
+                "model_state": model.state_dict(),
+                "category_to_idx": category_to_idx,
+                "idx_to_category": idx_to_category,
+                "image_size": IMAGE_SIZE,
+                "epoch": epoch,
+                "val_acc": val_acc,
+                "train_acc": train_acc,
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict()
+            }, ckpt_path)
+            print(f"    Saved new best to {ckpt_path} (val_acc={val_acc:.3f})")
+        else:
+            patience_counter += 1
+            if patience_counter >= EARLY_STOPPING_PATIENCE:
+                print(f"Early stopping triggered after {EARLY_STOPPING_PATIENCE} epochs without improvement")
+                break
+    
+    print(f"\nTraining completed!")
+    print(f"Best validation accuracy: {best_val_acc:.3f}")
+    
+    # Save training history
+    history_file = OUTPUT_DIR / "training_history.json"
+    with open(history_file, 'w') as f:
+        json.dump(training_history, f, indent=2)
+    
+    # Optional: Test evaluation if test set exists
+    if test_root.exists():
+        try:
+            test_ds = UICategoryDataset(test_root, category_to_idx, transform=eval_tfms)
+            test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False,
+                                   num_workers=NUM_WORKERS, pin_memory=True)
+            test_loss, test_acc = evaluate(test_loader)
+            print(f"Test accuracy: {test_acc:.3f}")
+            
+            # Add test results to final summary
+            test_results = {
+                "test_loss": test_loss,
+                "test_acc": test_acc,
+                "test_samples": len(test_ds)
+            }
+        except Exception as e:
+            print(f"Test evaluation failed: {e}")
+            test_results = None
+    else:
+        print("No test set found, skipping test evaluation")
+        test_results = None
+    
+    # Save final training summary
+    training_summary = {
+        "phase": "phase1",
+        "model_architecture": "ResNet50",
+        "num_epochs_trained": len(training_history),
+        "best_val_acc": best_val_acc,
+        "final_train_acc": training_history[-1]["train_acc"] if training_history else 0,
+        "num_categories": num_categories,
+        "categories": categories,
+        "total_train_samples": len(train_ds),
+        "total_val_samples": len(val_ds),
+        "hyperparameters": {
+            "learning_rate": LEARNING_RATE,
+            "weight_decay": WEIGHT_DECAY,
+            "batch_size": BATCH_SIZE,
+            "scheduler_type": SCHEDULER_TYPE,
+            "warmup_ratio": WARMUP_RATIO,
+            "mixed_precision": MIXED_PRECISION,
+            "seed": SEED
+        },
+        "test_results": test_results,
+        "training_time_total": sum(h["time_seconds"] for h in training_history),
+        "model_files": {
+            "best_checkpoint": str(OUTPUT_DIR / "phase1_resnet50_best.pt"),
+            "training_history": str(history_file),
+            "category_mappings": [
+                str(OUTPUT_DIR / "category_to_idx.json"),
+                str(OUTPUT_DIR / "idx_to_category.json")
+            ]
+        }
+    }
+    
+    summary_file = OUTPUT_DIR / "phase1_training_summary.json"
+    with open(summary_file, 'w') as f:
+        json.dump(training_summary, f, indent=2)
+    
+    print(f"\nFiles saved:")
+    print(f"- Best model: {OUTPUT_DIR / 'phase1_resnet50_best.pt'}")
+    print(f"- Training history: {history_file}")
+    print(f"- Training summary: {summary_file}")
+    print(f"- Label mappings: {OUTPUT_DIR / 'category_to_idx.json'}")
+    
+    return training_summary
+
+validation:
+  pre_execution:
+    - dataset_root_exists: "verify dataset_root directory exists"
+    - model_config_exists: "verify model configuration file exists"
+    - positive_epochs: "num_epochs > 0"
+    - positive_lr: "learning_rate > 0"
+    - valid_batch_size: "batch_size > 0"
+    - valid_weight_decay: "weight_decay >= 0"
+    - valid_warmup_ratio: "0 <= warmup_ratio <= 1"
+    - train_val_splits_exist: "verify train and val directories exist"
+  
+  post_execution:
+    - best_model_saved: "verify best model checkpoint exists"
+    - training_history_saved: "verify training history file exists"
+    - summary_saved: "verify training summary file exists"
+    - label_mappings_saved: "verify label mapping files exist"
+    - model_loadable: "verify saved model can be loaded"
+
+outputs:
+  files:
+    - "{{output_dir}}/phase1_resnet50_best.pt"
+    - "{{output_dir}}/training_history.json"
+    - "{{output_dir}}/phase1_training_summary.json"
+    - "{{output_dir}}/category_to_idx.json"
+    - "{{output_dir}}/idx_to_category.json"
+  
+  metrics:
+    - best_val_accuracy: "best validation accuracy achieved"
+    - final_train_accuracy: "final training accuracy"
+    - epochs_trained: "total epochs completed"
+    - training_time: "total training time in seconds"
+  
+  metadata:
+    - model_architecture: "ResNet50CategoryClassifier"
+    - num_categories: "number of UI categories"
+    - total_parameters: "total model parameters"
+    - hyperparameters: "training hyperparameters used"

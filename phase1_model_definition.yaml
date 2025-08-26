@@ -1,0 +1,205 @@
+name: "phase1_model_definition"
+version: "1.0.0"
+description: "Define ResNet50-based category classifier architecture for Phase 1"
+
+parameters:
+  required:
+    - num_categories: {type: int, description: "Number of UI categories to classify"}
+  
+  optional:
+    - backbone: {type: str, default: "resnet50", description: "Backbone architecture"}
+    - pretrained_weights: {type: str, default: "IMAGENET1K_V2", description: "Pretrained weights to use"}
+    - dropout_rate: {type: float, default: 0.2, description: "Dropout rate in classifier head"}
+    - freeze_backbone: {type: bool, default: false, description: "Freeze backbone parameters"}
+    - label_smoothing: {type: float, default: 0.05, description: "Label smoothing for CrossEntropy loss"}
+    - output_dir: {type: str, default: "/kaggle/working/phase1_model", description: "Output directory"}
+
+dependencies:
+  packages: ["torch", "torchvision", "json", "pathlib"]
+  bricks: ["requirements", "label_mapping"]
+
+execution:
+  main_script: |
+    import torch
+    import torch.nn as nn
+    from torchvision.models import resnet50, ResNet50_Weights
+    import json
+    from pathlib import Path
+    
+    # Configuration from parameters
+    NUM_CATEGORIES = {{num_categories}}
+    BACKBONE = "{{backbone}}"
+    PRETRAINED_WEIGHTS = "{{pretrained_weights}}"
+    DROPOUT_RATE = {{dropout_rate}}
+    FREEZE_BACKBONE = {{freeze_backbone}}
+    LABEL_SMOOTHING = {{label_smoothing}}
+    OUTPUT_DIR = Path("{{output_dir}}")
+    
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    print(f"Defining Phase 1 model architecture")
+    print(f"Categories: {NUM_CATEGORIES}")
+    print(f"Backbone: {BACKBONE} with {PRETRAINED_WEIGHTS} weights")
+    print(f"Dropout rate: {DROPOUT_RATE}")
+    print(f"Label smoothing: {LABEL_SMOOTHING}")
+    
+    class Phase1CategoryClassifier(nn.Module):
+        """ResNet50-based UI category classifier"""
+        
+        def __init__(self, num_categories, dropout_rate=0.2, pretrained=True):
+            super(Phase1CategoryClassifier, self).__init__()
+            
+            # Load ResNet50 backbone
+            if pretrained:
+                weights = ResNet50_Weights.IMAGENET1K_V2
+                self.backbone = resnet50(weights=weights)
+            else:
+                self.backbone = resnet50(weights=None)
+            
+            # Store original feature dimension
+            self.feature_dim = self.backbone.fc.in_features
+            
+            # Replace classifier head as in source code
+            self.backbone.fc = nn.Sequential(
+                nn.Dropout(p=dropout_rate),
+                nn.Linear(self.feature_dim, num_categories)
+            )
+            
+            self.num_categories = num_categories
+            self.dropout_rate = dropout_rate
+        
+        def forward(self, x):
+            return self.backbone(x)
+        
+        def get_features(self, x):
+            """Extract features before final classification layer"""
+            # Forward through backbone without final fc layer
+            x = self.backbone.conv1(x)
+            x = self.backbone.bn1(x)
+            x = self.backbone.relu(x)
+            x = self.backbone.maxpool(x)
+            
+            x = self.backbone.layer1(x)
+            x = self.backbone.layer2(x)
+            x = self.backbone.layer3(x)
+            x = self.backbone.layer4(x)
+            
+            x = self.backbone.avgpool(x)
+            x = torch.flatten(x, 1)
+            
+            return x
+        
+        def freeze_backbone(self):
+            """Freeze backbone parameters"""
+            for param in self.backbone.parameters():
+                param.requires_grad = False
+            # Unfreeze only the classifier head
+            for param in self.backbone.fc.parameters():
+                param.requires_grad = True
+        
+        def unfreeze_backbone(self):
+            """Unfreeze all parameters"""
+            for param in self.backbone.parameters():
+                param.requires_grad = True
+    
+    # Create model instance
+    model = Phase1CategoryClassifier(
+        num_categories=NUM_CATEGORIES,
+        dropout_rate=DROPOUT_RATE,
+        pretrained=True
+    )
+    
+    if FREEZE_BACKBONE:
+        model.freeze_backbone()
+        print("Backbone parameters frozen")
+    
+    # Define loss function with label smoothing (as in source code)
+    criterion = nn.CrossEntropyLoss(label_smoothing=LABEL_SMOOTHING)
+    
+    # Model summary
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    
+    print(f"\nModel Summary:")
+    print(f"- Total parameters: {total_params:,}")
+    print(f"- Trainable parameters: {trainable_params:,}")
+    print(f"- Feature dimension: {model.feature_dim}")
+    print(f"- Output classes: {NUM_CATEGORIES}")
+    
+    # Save model architecture definition
+    model_config = {
+        "architecture": "ResNet50CategoryClassifier",
+        "num_categories": NUM_CATEGORIES,
+        "backbone": BACKBONE,
+        "pretrained_weights": PRETRAINED_WEIGHTS,
+        "dropout_rate": DROPOUT_RATE,
+        "label_smoothing": LABEL_SMOOTHING,
+        "freeze_backbone": FREEZE_BACKBONE,
+        "feature_dim": model.feature_dim,
+        "total_params": total_params,
+        "trainable_params": trainable_params,
+        "model_state_dict_keys": list(model.state_dict().keys())
+    }
+    
+    config_file = OUTPUT_DIR / "phase1_model_config.json"
+    with open(config_file, 'w') as f:
+        json.dump(model_config, f, indent=2)
+    
+    # Save model architecture (structure only, no weights)
+    architecture_file = OUTPUT_DIR / "phase1_model_architecture.pt"
+    torch.save({
+        'model_class': 'Phase1CategoryClassifier',
+        'model_config': model_config,
+        'model_state_keys': list(model.state_dict().keys()),
+        'criterion_class': 'CrossEntropyLoss',
+        'criterion_config': {'label_smoothing': LABEL_SMOOTHING}
+    }, architecture_file)
+    
+    print(f"\nModel configuration saved to: {config_file}")
+    print(f"Architecture definition saved to: {architecture_file}")
+    
+    # Test model with dummy input
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    
+    dummy_input = torch.randn(2, 3, 224, 224).to(device)
+    with torch.no_grad():
+        output = model(dummy_input)
+        features = model.get_features(dummy_input)
+    
+    print(f"\nModel test successful:")
+    print(f"- Input shape: {dummy_input.shape}")
+    print(f"- Output shape: {output.shape}")
+    print(f"- Features shape: {features.shape}")
+    print(f"- Device: {device}")
+    
+    return model, criterion, model_config
+
+validation:
+  pre_execution:
+    - positive_categories: "num_categories > 0"
+    - valid_dropout: "0 <= dropout_rate <= 1"
+    - valid_label_smoothing: "0 <= label_smoothing <= 1"
+    - torch_available: "verify PyTorch installation"
+  
+  post_execution:
+    - model_created: "verify model instance was created"
+    - config_files_saved: "verify configuration files exist"
+    - model_forward_test: "test forward pass with dummy input"
+    - parameter_counts_match: "verify parameter counts are reasonable"
+
+outputs:
+  files:
+    - "{{output_dir}}/phase1_model_config.json"
+    - "{{output_dir}}/phase1_model_architecture.pt"
+  
+  objects:
+    - model: "Phase1CategoryClassifier instance"
+    - criterion: "CrossEntropyLoss with label smoothing"
+  
+  metadata:
+    - architecture: "ResNet50CategoryClassifier"
+    - total_parameters: "total number of model parameters"
+    - trainable_parameters: "number of trainable parameters"
+    - feature_dimension: "backbone feature dimension"
+    - output_classes: "number of output categories"

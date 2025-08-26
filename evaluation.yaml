@@ -1,0 +1,551 @@
+name: "evaluation"
+version: "1.0.0"
+description: "Evaluate trained models on test sets and generate comprehensive performance reports"
+
+parameters:
+  required:
+    - dataset_root: {type: str, description: "Root path to split dataset directory"}
+    - phase1_model_path: {type: str, description: "Path to trained Phase 1 model checkpoint"}
+    - phase2_models_dir: {type: str, description: "Directory containing trained Phase 2 model checkpoints"}
+  
+  optional:
+    - eval_phase1: {type: bool, default: true, description: "Evaluate Phase 1 model"}
+    - eval_phase2: {type: bool, default: true, description: "Evaluate Phase 2 models"}
+    - metrics: {type: list, default: ["accuracy", "precision", "recall", "f1"], description: "Metrics to compute"}
+    - batch_size: {type: int, default: 32, description: "Evaluation batch size"}
+    - num_workers: {type: int, default: 2, description: "Number of data loading workers"}
+    - output_dir: {type: str, default: "/kaggle/working/evaluation_results", description: "Output directory"}
+    - generate_confusion_matrix: {type: bool, default: true, description: "Generate confusion matrices"}
+    - save_predictions: {type: bool, default: true, description: "Save detailed predictions"}
+
+dependencies:
+  packages: ["torch", "torchvision", "clip", "sklearn", "numpy", "pandas", "matplotlib", "seaborn", "json", "pathlib"]
+  bricks: ["requirements", "phase1_training", "phase2_training"]
+
+execution:
+  main_script: |
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.data import Dataset, DataLoader
+    from torchvision import transforms
+    from torchvision.models import resnet50, ResNet50_Weights
+    from PIL import Image
+    from pathlib import Path
+    import json
+    import numpy as np
+    import pandas as pd
+    from sklearn.metrics import accuracy_score, precision_recall_fscore_support, confusion_matrix, classification_report
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    
+    try:
+        import clip
+    except ImportError:
+        import subprocess
+        subprocess.run(["pip", "install", "git+https://github.com/openai/CLIP.git"], check=True)
+        import clip
+    
+    # Configuration from parameters
+    DATASET_ROOT = Path("{{dataset_root}}")
+    PHASE1_MODEL_PATH = Path("{{phase1_model_path}}")
+    PHASE2_MODELS_DIR = Path("{{phase2_models_dir}}")
+    EVAL_PHASE1 = {{eval_phase1}}
+    EVAL_PHASE2 = {{eval_phase2}}
+    METRICS = {{metrics}}
+    BATCH_SIZE = {{batch_size}}
+    NUM_WORKERS = {{num_workers}}
+    OUTPUT_DIR = Path("{{output_dir}}")
+    GENERATE_CONFUSION_MATRIX = {{generate_confusion_matrix}}
+    SAVE_PREDICTIONS = {{save_predictions}}
+    
+    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    print(f"Starting model evaluation")
+    print(f"Device: {DEVICE}")
+    print(f"Phase 1 evaluation: {EVAL_PHASE1}")
+    print(f"Phase 2 evaluation: {EVAL_PHASE2}")
+    print(f"Metrics to compute: {METRICS}")
+    
+    # Helper functions and dataset classes (from source code)
+    IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+    
+    def list_category_paths(split_dir: Path):
+        return sorted([p for p in split_dir.iterdir() if p.is_dir()])
+    
+    def list_images_under_category(category_dir: Path):
+        files = []
+        for comp_dir in category_dir.iterdir():
+            if comp_dir.is_dir():
+                for f in comp_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in IMG_EXTS:
+                        files.append(f)
+        return files
+    
+    class UICategoryDataset(Dataset):
+        """Dataset for Phase 1 evaluation."""
+        def __init__(self, split_root: Path, category_to_idx: dict, transform=None):
+            self.transform = transform
+            self.samples = []
+            self.category_to_idx = category_to_idx
+    
+            for cat in sorted(category_to_idx.keys()):
+                cat_dir = split_root / cat
+                if not cat_dir.exists(): 
+                    continue
+                for img_path in list_images_under_category(cat_dir):
+                    self.samples.append((img_path, category_to_idx[cat]))
+    
+            if len(self.samples) == 0:
+                raise RuntimeError(f"No images found under {split_root}")
+    
+        def __len__(self): 
+            return len(self.samples)
+    
+        def __getitem__(self, idx):
+            path, y = self.samples[idx]
+            img = Image.open(path).convert("RGB")
+            if self.transform: 
+                img = self.transform(img)
+            return img, y, str(path)
+    
+    class CategoryComponentDataset(Dataset):
+        """Dataset for Phase 2 evaluation."""
+        def __init__(self, root: Path, category: str, components: list, component_to_idx: dict, split: str = "test", transform=None):
+            self.transform = transform
+            self.category = category
+            self.components = components
+            self.component_to_idx = component_to_idx
+            self.samples = []
+            
+            category_folder = root / split / category
+            if not category_folder.exists():
+                raise FileNotFoundError(f"Category folder not found: {category_folder}")
+            
+            for component in self.components:
+                component_dir = category_folder / component
+                if component_dir.exists():
+                    for img_path in component_dir.iterdir():
+                        if img_path.suffix.lower() in IMG_EXTS:
+                            self.samples.append((img_path, self.component_to_idx[component]))
+            
+            if len(self.samples) == 0:
+                raise ValueError(f"No samples found for category {category} in {split}")
+    
+        def __len__(self):
+            return len(self.samples)
+    
+        def __getitem__(self, idx):
+            img_path, label = self.samples[idx]
+            img = Image.open(img_path).convert("RGB")
+            if self.transform:
+                img = self.transform(img)
+            return img, label, str(img_path)
+    
+    def compute_metrics(y_true, y_pred, labels=None):
+        """Compute evaluation metrics."""
+        metrics_dict = {}
+        
+        # Accuracy
+        metrics_dict['accuracy'] = accuracy_score(y_true, y_pred)
+        
+        # Precision, Recall, F1
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average='weighted', zero_division=0
+        )
+        metrics_dict['precision'] = precision
+        metrics_dict['recall'] = recall
+        metrics_dict['f1'] = f1
+        
+        # Per-class metrics
+        if labels:
+            precision_per_class, recall_per_class, f1_per_class, _ = precision_recall_fscore_support(
+                y_true, y_pred, average=None, zero_division=0
+            )
+            
+            per_class_metrics = {}
+            for i, label in enumerate(labels):
+                per_class_metrics[label] = {
+                    'precision': precision_per_class[i] if i < len(precision_per_class) else 0,
+                    'recall': recall_per_class[i] if i < len(recall_per_class) else 0,
+                    'f1': f1_per_class[i] if i < len(f1_per_class) else 0
+                }
+            metrics_dict['per_class'] = per_class_metrics
+        
+        return metrics_dict
+    
+    def plot_confusion_matrix(y_true, y_pred, labels, title, save_path):
+        """Generate and save confusion matrix plot."""
+        cm = confusion_matrix(y_true, y_pred)
+        
+        plt.figure(figsize=(10, 8))
+        sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', 
+                    xticklabels=labels, yticklabels=labels)
+        plt.title(title)
+        plt.xlabel('Predicted')
+        plt.ylabel('Actual')
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        
+        return cm
+    
+    # Phase 1 Evaluation
+    def evaluate_phase1():
+        """Evaluate Phase 1 ResNet50 model."""
+        print(f"\n{'='*50}")
+        print("EVALUATING PHASE 1 MODEL")
+        print(f"{'='*50}")
+        
+        if not PHASE1_MODEL_PATH.exists():
+            raise FileNotFoundError(f"Phase 1 model not found: {PHASE1_MODEL_PATH}")
+        
+        # Load model checkpoint
+        checkpoint = torch.load(PHASE1_MODEL_PATH, map_location=DEVICE)
+        category_to_idx = checkpoint["category_to_idx"]
+        idx_to_category = checkpoint["idx_to_category"]
+        
+        # Load model architecture
+        model = resnet50(weights=None)
+        model.fc = nn.Sequential(
+            nn.Dropout(p=0.2),
+            nn.Linear(model.fc.in_features, len(category_to_idx))
+        )
+        model.load_state_dict(checkpoint["model_state"])
+        model.to(DEVICE)
+        model.eval()
+        
+        # Setup transforms
+        eval_transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=ResNet50_Weights.IMAGENET1K_V2.transforms().mean,
+                               std=ResNet50_Weights.IMAGENET1K_V2.transforms().std),
+        ])
+        
+        # Load test dataset
+        test_root = DATASET_ROOT / "test"
+        if not test_root.exists():
+            print("No test set found for Phase 1 evaluation")
+            return None
+        
+        test_dataset = UICategoryDataset(test_root, category_to_idx, transform=eval_transform)
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False,
+                                num_workers=NUM_WORKERS, pin_memory=True)
+        
+        print(f"Test samples: {len(test_dataset)}")
+        
+        # Evaluation loop
+        predictions = []
+        true_labels = []
+        file_paths = []
+        
+        with torch.no_grad():
+            for imgs, labels, paths in test_loader:
+                imgs, labels = imgs.to(DEVICE), labels.to(DEVICE)
+                
+                outputs = model(imgs)
+                _, preds = torch.max(outputs, 1)
+                
+                predictions.extend(preds.cpu().numpy())
+                true_labels.extend(labels.cpu().numpy())
+                file_paths.extend(paths)
+        
+        # Convert to category names
+        pred_categories = [idx_to_category[int(p)] for p in predictions]
+        true_categories = [idx_to_category[int(t)] for t in true_labels]
+        
+        # Compute metrics
+        categories = list(category_to_idx.keys())
+        metrics = compute_metrics(true_labels, predictions, categories)
+        
+        print(f"Phase 1 Results:")
+        print(f"Accuracy: {metrics['accuracy']:.4f}")
+        print(f"Precision: {metrics['precision']:.4f}")
+        print(f"Recall: {metrics['recall']:.4f}")
+        print(f"F1-Score: {metrics['f1']:.4f}")
+        
+        # Save results
+        phase1_results = {
+            "model_type": "ResNet50",
+            "test_samples": len(test_dataset),
+            "accuracy": metrics['accuracy'],
+            "precision": metrics['precision'],
+            "recall": metrics['recall'],
+            "f1": metrics['f1'],
+            "per_class_metrics": metrics['per_class'],
+            "categories": categories
+        }
+        
+        if SAVE_PREDICTIONS:
+            predictions_df = pd.DataFrame({
+                'file_path': file_paths,
+                'true_category': true_categories,
+                'predicted_category': pred_categories,
+                'correct': [t == p for t, p in zip(true_categories, pred_categories)]
+            })
+            predictions_file = OUTPUT_DIR / "phase1_predictions.csv"
+            predictions_df.to_csv(predictions_file, index=False)
+            phase1_results['predictions_file'] = str(predictions_file)
+        
+        if GENERATE_CONFUSION_MATRIX:
+            cm_path = OUTPUT_DIR / "phase1_confusion_matrix.png"
+            cm = plot_confusion_matrix(true_labels, predictions, categories, 
+                                     "Phase 1: UI Category Classification", cm_path)
+            phase1_results['confusion_matrix_file'] = str(cm_path)
+            phase1_results['confusion_matrix'] = cm.tolist()
+        
+        return phase1_results
+    
+    # Phase 2 Evaluation
+    def evaluate_phase2():
+        """Evaluate Phase 2 CLIP models."""
+        print(f"\n{'='*50}")
+        print("EVALUATING PHASE 2 MODELS")
+        print(f"{'='*50}")
+        
+        if not PHASE2_MODELS_DIR.exists():
+            raise FileNotFoundError(f"Phase 2 models directory not found: {PHASE2_MODELS_DIR}")
+        
+        # Find available model files
+        model_files = list(PHASE2_MODELS_DIR.glob("*_clip_best.pt"))
+        if not model_files:
+            print("No Phase 2 model files found")
+            return None
+        
+        phase2_results = {}
+        overall_predictions = []
+        
+        # Setup transforms
+        eval_transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073], 
+                               std=[0.26862954, 0.26130258, 0.27577711])
+        ])
+        
+        for model_file in model_files:
+            # Extract category name from filename
+            category_name = model_file.stem.replace("_clip_best", "")
+            
+            print(f"\nEvaluating {category_name}...")
+            
+            try:
+                # Load model checkpoint
+                checkpoint = torch.load(model_file, map_location=DEVICE)
+                components = checkpoint["components"]
+                component_to_idx = checkpoint["component_to_idx"]
+                idx_to_component = checkpoint["idx_to_component"]
+                
+                # Load CLIP model and head
+                clip_model, _ = clip.load("ViT-B/32", device=DEVICE)
+                clip_model.load_state_dict(checkpoint["clip_model_state"])
+                clip_model.float()
+                clip_model.eval()
+                
+                # Create and load classification head
+                feature_dim = clip_model.visual.output_dim
+                head = nn.Sequential(
+                    nn.Dropout(0.1),
+                    nn.Linear(feature_dim, len(components))
+                )
+                head.load_state_dict(checkpoint["head_state"])
+                head.float()
+                head.to(DEVICE)
+                head.eval()
+                
+                # Load test dataset
+                test_root = DATASET_ROOT / "test"
+                if not test_root.exists():
+                    print(f"No test set found for {category_name}")
+                    continue
+                
+                test_dataset = CategoryComponentDataset(
+                    DATASET_ROOT, category_name, components, component_to_idx, "test", eval_transform
+                )
+                test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False,
+                                       num_workers=NUM_WORKERS, pin_memory=True)
+                
+                print(f"Test samples for {category_name}: {len(test_dataset)}")
+                
+                # Evaluation loop
+                predictions = []
+                true_labels = []
+                file_paths = []
+                
+                with torch.no_grad():
+                    for imgs, labels, paths in test_loader:
+                        imgs, labels = imgs.to(DEVICE), labels.to(DEVICE)
+                        
+                        # Extract CLIP features
+                        features = clip_model.encode_image(imgs)
+                        features = features / features.norm(dim=-1, keepdim=True)
+                        features = features.float()
+                        
+                        # Classify
+                        logits = head(features)
+                        _, preds = torch.max(logits, 1)
+                        
+                        predictions.extend(preds.cpu().numpy())
+                        true_labels.extend(labels.cpu().numpy())
+                        file_paths.extend(paths)
+                
+                # Convert to component names
+                pred_components = [idx_to_component[str(p)] for p in predictions]
+                true_components = [idx_to_component[str(t)] for t in true_labels]
+                
+                # Compute metrics
+                metrics = compute_metrics(true_labels, predictions, components)
+                
+                print(f"{category_name} Results:")
+                print(f"Accuracy: {metrics['accuracy']:.4f}")
+                print(f"Precision: {metrics['precision']:.4f}")
+                print(f"Recall: {metrics['recall']:.4f}")
+                print(f"F1-Score: {metrics['f1']:.4f}")
+                
+                # Save results for this category
+                category_results = {
+                    "category": category_name,
+                    "model_type": "CLIP_ViT-B/32",
+                    "test_samples": len(test_dataset),
+                    "num_components": len(components),
+                    "components": components,
+                    "accuracy": metrics['accuracy'],
+                    "precision": metrics['precision'],
+                    "recall": metrics['recall'],
+                    "f1": metrics['f1'],
+                    "per_class_metrics": metrics['per_class']
+                }
+                
+                if SAVE_PREDICTIONS:
+                    predictions_df = pd.DataFrame({
+                        'file_path': file_paths,
+                        'category': category_name,
+                        'true_component': true_components,
+                        'predicted_component': pred_components,
+                        'correct': [t == p for t, p in zip(true_components, pred_components)]
+                    })
+                    predictions_file = OUTPUT_DIR / f"phase2_{category_name}_predictions.csv"
+                    predictions_df.to_csv(predictions_file, index=False)
+                    category_results['predictions_file'] = str(predictions_file)
+                    
+                    # Add to overall predictions
+                    overall_predictions.extend(predictions_df.to_dict('records'))
+                
+                if GENERATE_CONFUSION_MATRIX:
+                    cm_path = OUTPUT_DIR / f"phase2_{category_name}_confusion_matrix.png"
+                    cm = plot_confusion_matrix(true_labels, predictions, components,
+                                             f"Phase 2: {category_name} Component Classification", cm_path)
+                    category_results['confusion_matrix_file'] = str(cm_path)
+                    category_results['confusion_matrix'] = cm.tolist()
+                
+                phase2_results[category_name] = category_results
+                
+            except Exception as e:
+                print(f"Error evaluating {category_name}: {e}")
+                continue
+        
+        if SAVE_PREDICTIONS and overall_predictions:
+            overall_df = pd.DataFrame(overall_predictions)
+            overall_file = OUTPUT_DIR / "phase2_all_predictions.csv"
+            overall_df.to_csv(overall_file, index=False)
+        
+        return phase2_results
+    
+    # Main evaluation execution
+    evaluation_results = {}
+    
+    if EVAL_PHASE1:
+        try:
+            phase1_results = evaluate_phase1()
+            if phase1_results:
+                evaluation_results['phase1'] = phase1_results
+        except Exception as e:
+            print(f"Phase 1 evaluation failed: {e}")
+    
+    if EVAL_PHASE2:
+        try:
+            phase2_results = evaluate_phase2()
+            if phase2_results:
+                evaluation_results['phase2'] = phase2_results
+        except Exception as e:
+            print(f"Phase 2 evaluation failed: {e}")
+    
+    # Save comprehensive evaluation results
+    if evaluation_results:
+        results_file = OUTPUT_DIR / "comprehensive_evaluation_results.json"
+        with open(results_file, 'w') as f:
+            json.dump(evaluation_results, f, indent=2, default=str)
+        
+        # Generate summary report
+        summary = {
+            "evaluation_date": str(pd.Timestamp.now()),
+            "phases_evaluated": list(evaluation_results.keys()),
+            "metrics_computed": METRICS
+        }
+        
+        if 'phase1' in evaluation_results:
+            summary['phase1_accuracy'] = evaluation_results['phase1']['accuracy']
+            summary['phase1_categories'] = len(evaluation_results['phase1']['categories'])
+        
+        if 'phase2' in evaluation_results:
+            phase2_accs = [r['accuracy'] for r in evaluation_results['phase2'].values()]
+            summary['phase2_avg_accuracy'] = np.mean(phase2_accs) if phase2_accs else 0
+            summary['phase2_categories_evaluated'] = len(evaluation_results['phase2'])
+            summary['phase2_best_category'] = max(evaluation_results['phase2'].keys(), 
+                                                 key=lambda k: evaluation_results['phase2'][k]['accuracy']) if phase2_accs else None
+        
+        summary_file = OUTPUT_DIR / "evaluation_summary.json"
+        with open(summary_file, 'w') as f:
+            json.dump(summary, f, indent=2, default=str)
+        
+        print(f"\n{'='*60}")
+        print("EVALUATION COMPLETE")
+        print(f"{'='*60}")
+        print(f"Results saved to: {results_file}")
+        print(f"Summary saved to: {summary_file}")
+        
+        if 'phase1' in evaluation_results:
+            print(f"Phase 1 accuracy: {evaluation_results['phase1']['accuracy']:.4f}")
+        
+        if 'phase2' in evaluation_results:
+            print(f"Phase 2 average accuracy: {summary.get('phase2_avg_accuracy', 0):.4f}")
+            print(f"Phase 2 categories evaluated: {summary.get('phase2_categories_evaluated', 0)}")
+    
+    return evaluation_results
+
+validation:
+  pre_execution:
+    - dataset_root_exists: "verify dataset_root directory exists"
+    - test_split_exists: "verify test split directory exists"
+    - valid_batch_size: "batch_size > 0"
+    - phase1_model_exists: "verify Phase 1 model file exists (if eval_phase1=true)"
+    - phase2_models_dir_exists: "verify Phase 2 models directory exists (if eval_phase2=true)"
+  
+  post_execution:
+    - results_file_saved: "verify evaluation results file exists"
+    - summary_file_saved: "verify evaluation summary file exists"
+    - confusion_matrices_saved: "verify confusion matrix files exist (if enabled)"
+    - predictions_saved: "verify prediction files exist (if enabled)"
+
+outputs:
+  files:
+    - "{{output_dir}}/comprehensive_evaluation_results.json"
+    - "{{output_dir}}/evaluation_summary.json"
+    - "{{output_dir}}/phase1_predictions.csv"
+    - "{{output_dir}}/phase2_*_predictions.csv"
+    - "{{output_dir}}/*_confusion_matrix.png"
+  
+  metrics:
+    - phase1_accuracy: "Phase 1 test accuracy"
+    - phase2_average_accuracy: "average Phase 2 test accuracy"
+    - per_category_accuracies: "accuracy per UI category"
+    - precision_recall_f1: "comprehensive performance metrics"
+  
+  metadata:
+    - phases_evaluated: "which phases were evaluated"
+    - total_test_samples: "total number of test samples"
+    - categories_evaluated: "number of categories evaluated"
+    - evaluation_date: "when evaluation was performed"
